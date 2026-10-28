@@ -1,0 +1,1106 @@
+// Command flickr-sync allinea Flickr alle foto modificate in Google Foto
+// (file Syncthing in ~/Inbox/Pixello DCIM), in modo reversibile, con una coda
+// di decisioni che l'utente risolve (anche tramite Claude) dalla CLI.
+//
+// Output testuale stabile, una riga per caso, campi separati da due spazi.
+// Codici di uscita: 0 ok, 1 errore, 2 autenticazione Flickr, 3 altra istanza.
+package main
+
+import (
+	"context"
+	"errors"
+	"flag"
+	"fmt"
+	"io"
+	"os"
+	"os/signal"
+	"path/filepath"
+	"sort"
+	"strconv"
+	"strings"
+	"syscall"
+	"time"
+
+	"flickrsync/internal/decide"
+	"flickrsync/internal/execute"
+	"flickrsync/internal/flickr"
+	"flickrsync/internal/local"
+	"flickrsync/internal/report"
+	"flickrsync/internal/store"
+	"flickrsync/internal/visual"
+)
+
+const (
+	exitErr    = 1
+	exitAuth   = 2
+	exitLocked = 3
+
+	msgLocked = "un'altra istanza di flickr-sync è in esecuzione"
+	purgeKey  = "purge"
+	purgeAge  = 30 * 24 * time.Hour
+)
+
+const usage = `uso: flickr-sync [--root DIR] [--source DIR] [--journal-dir DIR] <comando> [argomenti]
+
+comandi:
+  scan [--backlog]                      rileva le modifiche locali e valuta i casi
+  plan                                  casi pending, wait e ask
+  pending                               solo i casi ask (decisioni in attesa)
+  show <caso>                           dettaglio di un caso
+  approve <caso>... | approve --next N  esegue casi pending (manual/auto)
+  decide <caso> keep-copy|replace-original|skip
+  undo <azione>                         annulla un'azione
+  retry <caso>                          rivaluta un caso (anche done/undone/skipped)
+  log [N]                               ultime N azioni (default 20)
+  mode [dry-run|manual|auto]            mostra o imposta la modalità
+  purge [--older-than 30d] [--yes]      elenca (o cancella) le foto nel cestino
+  status                                modalità, conteggi, permessi del token
+`
+
+type app struct {
+	stdout, stderr io.Writer
+	now            func() time.Time
+	newClient      func() (*flickr.Client, error)
+	notify         func(title, body string) error
+	home           string
+
+	root, source, journalDir string
+	st                       *store.Store
+	rep                      *report.Report
+	fc                       *flickr.Client
+}
+
+func main() {
+	home, _ := os.UserHomeDir()
+	a := &app{stdout: os.Stdout, stderr: os.Stderr, now: time.Now, newClient: flickr.NewFromEnv,
+		notify: report.NotifySend, home: home}
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	code := a.run(ctx, os.Args[1:])
+	stop()
+	os.Exit(code)
+}
+
+// codeErr porta un codice di uscita specifico.
+type codeErr struct {
+	code int
+	msg  string
+}
+
+func (e *codeErr) Error() string { return e.msg }
+
+func fail(format string, args ...any) error {
+	return &codeErr{exitErr, fmt.Sprintf(format, args...)}
+}
+
+// isAuth: errore di autenticazione Flickr (codici 95-100), anche dentro
+// PermanentError o altri wrap.
+func isAuth(err error) bool {
+	var ae *flickr.APIError
+	return errors.As(err, &ae) && ae.Code >= 95 && ae.Code <= 100
+}
+
+func (a *app) run(ctx context.Context, args []string) int {
+	gf := flag.NewFlagSet("flickr-sync", flag.ContinueOnError)
+	gf.SetOutput(a.stderr)
+	gf.Usage = func() { fmt.Fprint(a.stderr, usage) }
+	gf.StringVar(&a.root, "root", filepath.Join(a.home, ".local/share/flickr-sync"), "cartella di stato")
+	gf.StringVar(&a.source, "source", filepath.Join(a.home, "Inbox/Pixello DCIM"), "cartella Syncthing delle foto")
+	gf.StringVar(&a.journalDir, "journal-dir", filepath.Join(a.home, "Documenti/Logseq/journals"), "cartella journal Logseq")
+	if err := gf.Parse(args); err != nil {
+		return exitErr
+	}
+	rest := gf.Args()
+	if len(rest) == 0 {
+		fmt.Fprint(a.stderr, usage)
+		return exitErr
+	}
+	cmd, cargs := rest[0], rest[1:]
+
+	type command struct {
+		fn   func(context.Context, []string) error
+		lock bool
+	}
+	cmds := map[string]command{
+		"status":  {a.cmdStatus, false},
+		"plan":    {a.cmdPlan, false},
+		"pending": {a.cmdPending, false},
+		"show":    {a.cmdShow, false},
+		"log":     {a.cmdLog, false},
+		"scan":    {a.cmdScan, true},
+		"approve": {a.cmdApprove, true},
+		"decide":  {a.cmdDecide, true},
+		"undo":    {a.cmdUndo, true},
+		"retry":   {a.cmdRetry, true},
+		"mode":    {a.cmdMode, true},
+		"purge":   {a.cmdPurge, true},
+	}
+	c, ok := cmds[cmd]
+	if !ok {
+		fmt.Fprintf(a.stderr, "flickr-sync: comando sconosciuto %q\n%s", cmd, usage)
+		return exitErr
+	}
+
+	st, err := store.Open(a.root)
+	if err != nil {
+		fmt.Fprintf(a.stderr, "flickr-sync: %v\n", err)
+		return exitErr
+	}
+	a.st = st
+	a.rep = &report.Report{JournalDir: a.journalDir, Notify: a.notify, Now: a.now, Store: st, Log: a.stderr}
+	if c.lock {
+		unlock, err := st.Lock()
+		if errors.Is(err, store.ErrLocked) {
+			fmt.Fprintln(a.stderr, msgLocked)
+			return exitLocked
+		}
+		if err != nil {
+			fmt.Fprintf(a.stderr, "flickr-sync: lock: %v\n", err)
+			return exitErr
+		}
+		defer unlock()
+	}
+	if err := c.fn(ctx, cargs); err != nil {
+		if isAuth(err) {
+			a.rep.AuthError()
+			fmt.Fprintf(a.stderr, "flickr-sync: errore di autenticazione Flickr: %v\n", err)
+			return exitAuth
+		}
+		fmt.Fprintf(a.stderr, "flickr-sync: %v\n", err)
+		var ce *codeErr
+		if errors.As(err, &ce) {
+			return ce.code
+		}
+		return exitErr
+	}
+	return 0
+}
+
+func (a *app) client() (*flickr.Client, error) {
+	if a.fc != nil {
+		return a.fc, nil
+	}
+	c, err := a.newClient()
+	if err != nil {
+		return nil, fail("credenziali Flickr: %v", err)
+	}
+	a.fc = c
+	return c, nil
+}
+
+func (a *app) executor() (*execute.Executor, error) {
+	fc, err := a.client()
+	if err != nil {
+		return nil, err
+	}
+	return &execute.Executor{F: fc, S: a.st, R: a.rep, Now: a.now}, nil
+}
+
+func (a *app) out(format string, args ...any) { fmt.Fprintf(a.stdout, format+"\n", args...) }
+func (a *app) warn(format string, args ...any) {
+	fmt.Fprintf(a.stderr, "flickr-sync: "+format+"\n", args...)
+}
+
+func (a *app) findCase(id string) (store.CaseRec, error) {
+	cs, err := a.st.Cases()
+	if err != nil {
+		return store.CaseRec{}, err
+	}
+	for _, c := range cs {
+		if c.ID == id {
+			return c, nil
+		}
+	}
+	return store.CaseRec{}, fail("caso %s non trovato", id)
+}
+
+// ---- formattazione ----
+
+func kindSlug(k decide.Kind) string {
+	switch k {
+	case decide.Nothing:
+		return "nulla"
+	case decide.Wait:
+		return "attesa"
+	case decide.ReplaceOriginal:
+		return "sostituisci-originale"
+	case decide.KeepCopyTrashOriginal:
+		return "tieni-copia"
+	case decide.ReplaceOriginalTrashCopy:
+		return "sostituisci-originale-cestina-copia"
+	case decide.Ask:
+		return "chiedi"
+	}
+	return "?"
+}
+
+func rowStr(r int) string {
+	if r == 0 {
+		return "riga -"
+	}
+	return "riga " + strconv.Itoa(r)
+}
+
+func privacyStr(p flickr.Privacy) string {
+	switch {
+	case p.Public:
+		return "pubblica"
+	case p.Friend && p.Family:
+		return "amici+famiglia"
+	case p.Friend:
+		return "amici"
+	case p.Family:
+		return "famiglia"
+	}
+	return "privata"
+}
+
+func hasTagPrefix(s flickr.Snapshot, prefix string) bool {
+	for _, t := range s.Tags {
+		if strings.HasPrefix(strings.ToLower(t.Raw), prefix) {
+			return true
+		}
+	}
+	return false
+}
+
+// photoBrief: "<id> (v12 f1 c0, pubblica)"; statistiche extra e flag solo se presenti.
+func photoBrief(s flickr.Snapshot) string {
+	st := s.Stats
+	b := fmt.Sprintf("v%d f%d c%d", st.Views, st.Faves, st.Comments)
+	for _, x := range []struct {
+		k string
+		n int
+	}{{"n", st.Notes}, {"p", st.People}, {"a", st.Albums}, {"g", st.Groups}} {
+		if x.n > 0 {
+			b += fmt.Sprintf(" %s%d", x.k, x.n)
+		}
+	}
+	b += ", " + privacyStr(s.Privacy)
+	if hasTagPrefix(s, "guard:") {
+		b += ", guard"
+	}
+	if hasTagPrefix(s, "flickrsync:trash=") {
+		b += ", cestino"
+	}
+	return s.ID + " (" + b + ")"
+}
+
+func copyNums(live *decide.Case) []int {
+	var nums []int
+	for n := range live.Copies {
+		nums = append(nums, n)
+	}
+	sort.Ints(nums)
+	return nums
+}
+
+// caseLine: una riga stabile per caso.
+func caseLine(c store.CaseRec) string {
+	reason := strings.Join(strings.Fields(c.Decision.Reason), " ")
+	if reason == "" {
+		reason = "-"
+	}
+	parts := []string{c.ID, c.Status, rowStr(c.Decision.Row), kindSlug(c.Decision.Kind), reason}
+	if c.Live != nil {
+		for _, o := range c.Live.Originals {
+			parts = append(parts, "orig="+photoBrief(o))
+		}
+		for _, n := range copyNums(c.Live) {
+			for _, s := range c.Live.Copies[n] {
+				parts = append(parts, fmt.Sprintf("copia~%d=%s", n, photoBrief(s)))
+			}
+		}
+	}
+	return strings.Join(parts, "  ")
+}
+
+// mainPhoto: la foto da linkare per il caso (originale, se no la copia piu' alta).
+func mainPhoto(live *decide.Case) string {
+	if live == nil {
+		return ""
+	}
+	if len(live.Originals) > 0 {
+		return live.Originals[0].ID
+	}
+	nums := copyNums(live)
+	for i := len(nums) - 1; i >= 0; i-- {
+		if ss := live.Copies[nums[i]]; len(ss) > 0 {
+			return ss[0].ID
+		}
+	}
+	return ""
+}
+
+func caseLink(c store.CaseRec) string {
+	if id := mainPhoto(c.Live); id != "" {
+		return "[" + c.Base + "](" + report.PhotoURL(id) + ")"
+	}
+	return "[" + c.Base + "]"
+}
+
+// ---- comandi di lettura ----
+
+func (a *app) cmdStatus(ctx context.Context, args []string) error {
+	cs, err := a.st.Cases()
+	if err != nil {
+		return err
+	}
+	counts := map[string]int{}
+	for _, c := range cs {
+		counts[c.Status]++
+	}
+	a.out("modalità: %s", a.st.Mode())
+	var parts []string
+	for _, s := range []string{"pending", "wait", "ask", "done", "partial", "undone", "undo_partial", "skipped"} {
+		parts = append(parts, fmt.Sprintf("%s=%d", s, counts[s]))
+	}
+	a.out("casi: %s", strings.Join(parts, " "))
+	acts, err := a.st.Actions()
+	if err != nil {
+		a.out("azioni: illeggibili (%v)", err)
+	} else {
+		a.out("azioni: %d", len(acts))
+	}
+	if n, _ := a.st.ActionsCorrupt(); n > 0 {
+		a.out("attenzione: ultima riga del log azioni troncata e ignorata")
+	}
+	fc, err := a.client()
+	if err != nil {
+		a.out("permessi token: non disponibili (%v)", err)
+		return nil
+	}
+	perms, err := fc.CheckPerms(ctx)
+	if err != nil {
+		a.out("permessi token: non disponibili (%v)", err)
+		return nil
+	}
+	a.out("permessi token: %s", perms)
+	return nil
+}
+
+func (a *app) listCases(statuses ...string) error {
+	cs, err := a.st.Cases()
+	if err != nil {
+		return err
+	}
+	want := map[string]bool{}
+	for _, s := range statuses {
+		want[s] = true
+	}
+	n := 0
+	for _, c := range cs {
+		if want[c.Status] {
+			a.out("%s", caseLine(c))
+			n++
+		}
+	}
+	if n == 0 {
+		a.out("nessun caso")
+	}
+	return nil
+}
+
+func (a *app) cmdPlan(_ context.Context, args []string) error {
+	return a.listCases("pending", "wait", "ask")
+}
+
+func (a *app) cmdPending(_ context.Context, args []string) error {
+	return a.listCases("ask")
+}
+
+func (a *app) cmdShow(_ context.Context, args []string) error {
+	if len(args) != 1 {
+		return fail("uso: show <caso>")
+	}
+	c, err := a.findCase(args[0])
+	if err != nil {
+		return err
+	}
+	a.out("caso: %s", c.ID)
+	a.out("stato: %s", c.Status)
+	a.out("decisione: %s  %s  %s", rowStr(c.Decision.Row), kindSlug(c.Decision.Kind), c.Decision.Reason)
+	if c.ActionID != "" {
+		a.out("azione: %s", c.ActionID)
+	}
+	if !c.Updated.IsZero() {
+		a.out("aggiornato: %s", c.Updated.Local().Format("2006-01-02 15:04"))
+	}
+	if c.Live == nil {
+		return nil
+	}
+	f := c.Live.Event.File
+	a.out("evento: %s  file: %s  mtime: %s", c.Live.Event.Kind, f.Path, f.ModTime.Local().Format("2006-01-02 15:04"))
+	show := func(label string, s flickr.Snapshot) {
+		var tags []string
+		for _, t := range s.Tags {
+			tags = append(tags, t.Raw)
+		}
+		geo := "no"
+		if s.Geo != nil {
+			geo = "sì"
+		}
+		st := s.Stats
+		a.out("%s  %s  %q  %s  viste=%d preferiti=%d commenti=%d note=%d persone=%d album=%d gruppi=%d  geo=%s  tag=%s  %s",
+			label, s.ID, s.Title, privacyStr(s.Privacy), st.Views, st.Faves, st.Comments, st.Notes, st.People,
+			st.Albums, st.Groups, geo, strings.Join(tags, ","), report.PhotoURL(s.ID))
+	}
+	if len(c.Live.Originals) == 0 {
+		a.out("orig  nessuna foto su Flickr")
+	}
+	for _, o := range c.Live.Originals {
+		show("orig", o)
+	}
+	for _, n := range copyNums(c.Live) {
+		for _, s := range c.Live.Copies[n] {
+			show(fmt.Sprintf("copia~%d", n), s)
+		}
+	}
+	return nil
+}
+
+func (a *app) cmdLog(_ context.Context, args []string) error {
+	n := 20
+	if len(args) > 1 {
+		return fail("uso: log [N]")
+	}
+	if len(args) == 1 {
+		v, err := strconv.Atoi(args[0])
+		if err != nil || v < 1 {
+			return fail("N non valido: %q", args[0])
+		}
+		n = v
+	}
+	acts, err := a.st.Actions()
+	if err != nil {
+		return err
+	}
+	if len(acts) > n {
+		acts = acts[len(acts)-n:]
+	}
+	if len(acts) == 0 {
+		a.out("nessuna azione")
+	}
+	for _, x := range acts {
+		var steps []string
+		for _, s := range x.Steps {
+			mark := "ok"
+			if !s.Done {
+				mark = "--"
+			}
+			steps = append(steps, fmt.Sprintf("%s:%s(%s)", s.Op, s.PhotoID, mark))
+		}
+		line := fmt.Sprintf("%s  %s  %s  %s  %s", x.ID, x.CaseID, x.Status, x.At.Local().Format("2006-01-02 15:04"), strings.Join(steps, " "))
+		if x.MotionNote {
+			line += "  motion-photo"
+		}
+		a.out("%s", line)
+	}
+	return nil
+}
+
+// ---- valutazione dei casi ----
+
+func statusFor(k decide.Kind) string {
+	switch k {
+	case decide.Ask:
+		return "ask"
+	case decide.Wait:
+		return "wait"
+	case decide.Nothing:
+		return "skipped"
+	}
+	return "pending"
+}
+
+// buildLive legge da Flickr originali e copie del caso (una ricerca + uno
+// Snapshot per foto).
+func (a *app) buildLive(ctx context.Context, base string, ev local.Event) (decide.Case, error) {
+	fc, err := a.client()
+	if err != nil {
+		return decide.Case{}, err
+	}
+	origs, copies, err := fc.FindByBase(ctx, base, ev.File.Name.Taken)
+	if err != nil {
+		return decide.Case{}, fmt.Errorf("ricerca su Flickr: %w", err)
+	}
+	live := decide.Case{Event: ev, LocalCopyMTime: ev.File.ModTime, Now: a.now(), Copies: map[int][]flickr.Snapshot{}}
+	for _, p := range origs {
+		s, err := fc.Snapshot(ctx, p.ID)
+		if err != nil {
+			return decide.Case{}, fmt.Errorf("lettura foto %s: %w", p.ID, err)
+		}
+		live.Originals = append(live.Originals, s)
+	}
+	for n, ps := range copies {
+		for _, p := range ps {
+			s, err := fc.Snapshot(ctx, p.ID)
+			if err != nil {
+				return decide.Case{}, fmt.Errorf("lettura foto %s: %w", p.ID, err)
+			}
+			live.Copies[n] = append(live.Copies[n], s)
+		}
+	}
+	return live, nil
+}
+
+// evaluate valuta (o rivaluta) il caso base per l'evento ev, lo salva e
+// aggiorna il blocco attivita' nel journal.
+func (a *app) evaluate(ctx context.Context, base string, ev local.Event, old *store.CaseRec) (store.CaseRec, error) {
+	live, err := a.buildLive(ctx, base, ev)
+	if err != nil {
+		return store.CaseRec{}, err
+	}
+	d := decide.Decide(live)
+	if ev.Kind == local.Rewritten && d.Kind == decide.ReplaceOriginal {
+		same, err := a.sameAsFlickr(ctx, ev.File.Path, live, d.ReplaceTarget)
+		if err != nil {
+			return store.CaseRec{}, err
+		}
+		if same {
+			d = decide.Decision{Kind: decide.Nothing, Row: 7, Reason: "riscrittura senza cambio visibile: nessun replace"}
+		}
+	}
+	rec := store.CaseRec{ID: base, Base: base, Status: statusFor(d.Kind), Decision: d, Live: &live, Updated: a.now()}
+	if old != nil {
+		rec.ActionID = old.ActionID
+	}
+	if err := a.st.PutCase(rec); err != nil {
+		return rec, err
+	}
+	a.caseTask(rec)
+	return rec, nil
+}
+
+// caseTask aggiorna il blocco attivita' del caso secondo lo stato.
+func (a *app) caseTask(c store.CaseRec) {
+	var err error
+	cmd := fmt.Sprintf("`flickr-sync show %s` oppure /flickr-decisioni", c.ID)
+	switch c.Status {
+	case "ask":
+		text := fmt.Sprintf("decidere su %s — %s", caseLink(c), c.Decision.Reason)
+		if c.Decision.Row > 0 {
+			text += fmt.Sprintf(" (riga %d)", c.Decision.Row)
+		}
+		err = a.rep.Task(c.ID, "TODO", text, cmd)
+	case "wait":
+		err = a.rep.Task(c.ID, "DOING", fmt.Sprintf("in attesa della copia su Flickr per %s — %s", caseLink(c), c.Decision.Reason),
+			fmt.Sprintf("`flickr-sync show %s`", c.ID))
+	case "skipped", "done", "undone":
+		err = a.rep.Task(c.ID, "DONE", "", "")
+	}
+	if err != nil {
+		a.warn("journal: %v", err)
+	}
+}
+
+func (a *app) sameAsFlickr(ctx context.Context, path string, live decide.Case, target string) (bool, error) {
+	loc, err := os.ReadFile(path)
+	if err != nil {
+		return false, fmt.Errorf("lettura file locale: %w", err)
+	}
+	var snap *flickr.Snapshot
+	for i := range live.Originals {
+		if live.Originals[i].ID == target {
+			snap = &live.Originals[i]
+		}
+	}
+	if snap == nil {
+		return false, fmt.Errorf("foto %s non trovata", target)
+	}
+	fc, err := a.client()
+	if err != nil {
+		return false, err
+	}
+	remote, err := fc.DownloadOriginal(ctx, *snap)
+	if err != nil {
+		return false, fmt.Errorf("download originale %s: %w", target, err)
+	}
+	same, err := visual.Same(loc, remote)
+	if err != nil {
+		return false, fmt.Errorf("confronto visivo: %w", err)
+	}
+	return same, nil
+}
+
+// refreshEvent ricarica dal disco il file dell'evento salvato nel caso.
+func refreshEvent(c store.CaseRec) (local.Event, error) {
+	if c.Live == nil || c.Live.Event.File.Path == "" {
+		return local.Event{}, fmt.Errorf("caso %s senza file locale registrato", c.ID)
+	}
+	ev := c.Live.Event
+	info, err := os.Stat(ev.File.Path)
+	if err != nil {
+		return local.Event{}, fmt.Errorf("file locale del caso %s: %w", c.ID, err)
+	}
+	ev.File.Size, ev.File.ModTime = info.Size(), info.ModTime()
+	return ev, nil
+}
+
+// better: l'evento rappresentativo di una foto rappresentativo di una foto: la copia ~N piu'
+// alta vince su una riscrittura dell'originale.
+func better(ev, cur local.Event) bool {
+	if ev.Kind != cur.Kind {
+		return ev.Kind == local.CopyAppeared
+	}
+	return ev.File.Name.Copy > cur.File.Name.Copy
+}
+
+func (a *app) countAsk() int {
+	cs, err := a.st.Cases()
+	if err != nil {
+		return 0
+	}
+	n := 0
+	for _, c := range cs {
+		if c.Status == "ask" {
+			n++
+		}
+	}
+	return n
+}
+
+// ---- scan ----
+
+func (a *app) cmdScan(ctx context.Context, args []string) error {
+	fs := flag.NewFlagSet("scan", flag.ContinueOnError)
+	fs.SetOutput(a.stderr)
+	backlog := fs.Bool("backlog", false, "tratta tutti i file come arretrato")
+	if err := fs.Parse(args); err != nil {
+		return fail("uso: scan [--backlog]")
+	}
+	files, err := local.Scan(a.source)
+	if err != nil {
+		return fmt.Errorf("scansione %s: %w", a.source, err)
+	}
+	prev, err := a.st.Files()
+	if err != nil {
+		return err
+	}
+	var events []local.Event
+	if *backlog || len(prev) == 0 {
+		events = local.Backlog(files)
+	} else {
+		events = local.Diff(files, prev)
+	}
+	cases, err := a.st.Cases()
+	if err != nil {
+		return err
+	}
+	byID := map[string]store.CaseRec{}
+	for _, c := range cases {
+		byID[c.ID] = c
+	}
+
+	rep := map[string]local.Event{}
+	paths := map[string][]local.File{}
+	for _, ev := range events {
+		b := ev.File.Name.Base
+		paths[b] = append(paths[b], ev.File)
+		if cur, ok := rep[b]; !ok || better(ev, cur) {
+			rep[b] = ev
+		}
+	}
+	// i casi wait si rivalutano a ogni scan
+	for _, c := range cases {
+		if _, ok := rep[c.ID]; ok || c.Status != "wait" {
+			continue
+		}
+		ev, err := refreshEvent(c)
+		if err != nil {
+			a.warn("%v", err)
+			continue
+		}
+		rep[c.ID] = ev
+	}
+
+	state := map[string]local.FileState{}
+	for _, f := range files {
+		state[f.Path] = local.FileState{Size: f.Size, ModTime: f.ModTime}
+	}
+	// evento non processato: lo stato del file torna come prima, cosi' il
+	// prossimo scan lo ripropone (copia -> di nuovo "nuova"; originale ->
+	// stato fittizio che Diff vede come riscrittura).
+	retryLater := func(base string) {
+		for _, f := range paths[base] {
+			switch {
+			case f.Name.Copy > 0:
+				if p, ok := prev[f.Path]; ok && !*backlog {
+					state[f.Path] = p
+				} else {
+					delete(state, f.Path)
+				}
+			default:
+				state[f.Path] = local.FileState{Size: -1}
+			}
+		}
+	}
+
+	bases := make([]string, 0, len(rep))
+	for b := range rep {
+		bases = append(bases, b)
+	}
+	sort.Strings(bases)
+	evaluated := 0
+	for _, b := range bases {
+		old, exists := byID[b]
+		if exists {
+			switch old.Status {
+			case "done", "undone", "undo_partial", "partial", "skipped":
+				continue // mai rivalutati in automatico: retry <caso>
+			}
+		}
+		var op *store.CaseRec
+		if exists {
+			op = &old
+		}
+		rec, err := a.evaluate(ctx, b, rep[b], op)
+		if err != nil {
+			if isAuth(err) || ctx.Err() != nil {
+				return err // stato file non salvato: tutto si ripresenta
+			}
+			a.warn("caso %s saltato: %v", b, err)
+			retryLater(b)
+			continue
+		}
+		evaluated++
+		a.out("%s", caseLine(rec))
+	}
+
+	executed := 0
+	if a.st.Mode() == store.ModeAuto {
+		n, err := a.executePending(ctx, nil)
+		executed = n
+		if err != nil {
+			if isAuth(err) || ctx.Err() != nil {
+				a.rep.Batch(executed)
+				return err
+			}
+			a.warn("%v", err)
+		}
+	}
+	if err := a.st.SaveFiles(state); err != nil {
+		return fmt.Errorf("salvataggio stato file: %w", err)
+	}
+	a.purgeReminder()
+	a.rep.Pending(a.countAsk())
+	a.rep.Batch(executed)
+	a.out("scan: %d eventi, %d casi valutati, %d azioni eseguite", len(events), evaluated, executed)
+	return nil
+}
+
+// executePending esegue i casi pending (tutti, o solo ids), in ordine.
+// Ritorna il numero di azioni concluse "done".
+func (a *app) executePending(ctx context.Context, ids []string) (int, error) {
+	ex, err := a.executor()
+	if err != nil {
+		return 0, err
+	}
+	cs, err := a.st.Cases()
+	if err != nil {
+		return 0, err
+	}
+	byID := map[string]store.CaseRec{}
+	for _, c := range cs {
+		byID[c.ID] = c
+	}
+	if ids == nil {
+		for _, c := range cs {
+			if c.Status == "pending" {
+				ids = append(ids, c.ID)
+			}
+		}
+	}
+	done := 0
+	var errs []error
+	for _, id := range ids {
+		c, ok := byID[id]
+		switch {
+		case !ok:
+			errs = append(errs, fmt.Errorf("caso %s non trovato", id))
+			continue
+		case c.Status != "pending":
+			errs = append(errs, fmt.Errorf("caso %s in stato %s: si eseguono solo i casi pending", id, c.Status))
+			continue
+		case c.Live == nil:
+			errs = append(errs, fmt.Errorf("caso %s senza dati: rilanciare retry %s", id, id))
+			continue
+		}
+		act, err := ex.Execute(ctx, c, *c.Live)
+		if errors.Is(err, execute.ErrNeedsDecision) {
+			nc, ferr := a.findCase(id)
+			if ferr == nil {
+				a.caseTask(nc)
+				a.out("%s  ask  %s", id, nc.Decision.Reason)
+			}
+			continue
+		}
+		if err != nil {
+			if isAuth(err) || ctx.Err() != nil {
+				return done, err
+			}
+			if act.ID != "" {
+				a.out("%s  %s  %s", id, act.Status, act.ID)
+			}
+			errs = append(errs, fmt.Errorf("caso %s: %w", id, err))
+			continue
+		}
+		a.out("%s  %s  %s", id, act.Status, act.ID)
+		done++
+	}
+	return done, errors.Join(errs...)
+}
+
+// purgeReminder: un solo TODO "purge" se il log azioni ha foto cestinate da
+// piu' di 30 giorni (conteggio dal log, senza chiamate a Flickr).
+func (a *app) purgeReminder() {
+	acts, err := a.st.Actions()
+	if err != nil {
+		return
+	}
+	deleted := map[string]bool{}
+	for _, x := range acts {
+		if x.CaseID != purgeKey {
+			continue
+		}
+		for _, s := range x.Steps {
+			if s.Op == "delete" && s.Done {
+				deleted[s.PhotoID] = true
+			}
+		}
+	}
+	cutoff := a.now().Add(-purgeAge)
+	old := map[string]bool{}
+	for _, x := range acts {
+		if x.CaseID == purgeKey || (x.Status != "done" && x.Status != "partial") || !x.At.Before(cutoff) {
+			continue
+		}
+		for _, s := range x.Steps {
+			if s.Op == "trash" && s.Done && !deleted[s.PhotoID] {
+				old[s.PhotoID] = true
+			}
+		}
+	}
+	if len(old) > 0 {
+		a.purgeTask(len(old))
+	}
+}
+
+func (a *app) purgeTask(n int) {
+	err := a.rep.Task(purgeKey, "TODO", fmt.Sprintf("cancellare definitivamente %d foto dal cestino", n),
+		"`flickr-sync purge --older-than 30d` (elenco), poi `flickr-sync purge --older-than 30d --yes`")
+	if err != nil {
+		a.warn("journal: %v", err)
+	}
+}
+
+// ---- comandi di scrittura ----
+
+func (a *app) cmdApprove(ctx context.Context, args []string) error {
+	fs := flag.NewFlagSet("approve", flag.ContinueOnError)
+	fs.SetOutput(a.stderr)
+	next := fs.Int("next", 0, "esegue i primi N casi pending")
+	if err := fs.Parse(args); err != nil {
+		return fail("uso: approve <caso>... | approve --next N")
+	}
+	ids := fs.Args()
+	if (*next > 0) == (len(ids) > 0) {
+		return fail("uso: approve <caso>... | approve --next N")
+	}
+	if m := a.st.Mode(); m == store.ModeDryRun {
+		return fail("modalità dry-run: approve rifiutato (passare a manual con `flickr-sync mode manual`)")
+	}
+	if *next > 0 {
+		cs, err := a.st.Cases()
+		if err != nil {
+			return err
+		}
+		for _, c := range cs {
+			if c.Status == "pending" && len(ids) < *next {
+				ids = append(ids, c.ID)
+			}
+		}
+		if len(ids) == 0 {
+			a.out("nessun caso pending")
+			return nil
+		}
+	}
+	n, err := a.executePending(ctx, ids)
+	a.rep.Pending(a.countAsk())
+	a.rep.Batch(n)
+	return err
+}
+
+func (a *app) cmdDecide(ctx context.Context, args []string) error {
+	if len(args) != 2 {
+		return fail("uso: decide <caso> keep-copy|replace-original|skip")
+	}
+	id, choice := args[0], args[1]
+	switch choice {
+	case "keep-copy", "replace-original", "skip":
+	default:
+		return fail("scelta %q sconosciuta (keep-copy|replace-original|skip)", choice)
+	}
+	c, err := a.findCase(id)
+	if err != nil {
+		return err
+	}
+	switch c.Status {
+	case "ask", "pending", "wait":
+	default:
+		return fail("caso %s in stato %s: niente da decidere (usare undo o retry)", id, c.Status)
+	}
+	if choice == "skip" {
+		c.Status, c.Updated = "skipped", a.now()
+		c.Decision.Reason = "saltato dall'utente"
+		if err := a.st.PutCase(c); err != nil {
+			return err
+		}
+		a.caseTask(c)
+		a.out("%s  skipped", id)
+		a.rep.Pending(a.countAsk())
+		return nil
+	}
+	if a.st.Mode() == store.ModeDryRun {
+		return fail("modalità dry-run: decide %s rifiutato (passare a manual con `flickr-sync mode manual`)", choice)
+	}
+	ev, err := refreshEvent(c)
+	if err != nil {
+		return err
+	}
+	live, err := a.buildLive(ctx, c.Base, ev)
+	if err != nil {
+		return err
+	}
+	d, err := execute.ManualDecision(live, choice)
+	if err != nil {
+		return fail("caso %s: %v", id, err)
+	}
+	ex, err := a.executor()
+	if err != nil {
+		return err
+	}
+	c.Live = &live
+	act, err := ex.ExecuteDecision(ctx, c, live, d)
+	if errors.Is(err, execute.ErrNeedsDecision) {
+		if nc, ferr := a.findCase(id); ferr == nil {
+			a.caseTask(nc)
+		}
+		a.out("%s  ask  %v", id, err)
+		return &codeErr{exitErr, err.Error()}
+	}
+	if act.ID != "" {
+		a.out("%s  %s  %s", id, act.Status, act.ID)
+	}
+	if act.Status == "done" {
+		a.rep.Batch(1)
+	}
+	a.rep.Pending(a.countAsk())
+	return err
+}
+
+func (a *app) cmdUndo(ctx context.Context, args []string) error {
+	if len(args) != 1 {
+		return fail("uso: undo <azione>")
+	}
+	ex, err := a.executor()
+	if err != nil {
+		return err
+	}
+	act, err := ex.Undo(ctx, args[0])
+	if act.ID != "" {
+		a.out("%s  %s", act.ID, act.Status)
+	}
+	return err
+}
+
+func (a *app) cmdRetry(ctx context.Context, args []string) error {
+	if len(args) != 1 {
+		return fail("uso: retry <caso>")
+	}
+	c, err := a.findCase(args[0])
+	if err != nil {
+		return err
+	}
+	ev, err := refreshEvent(c)
+	if err != nil {
+		return err
+	}
+	rec, err := a.evaluate(ctx, c.ID, ev, &c)
+	if err != nil {
+		return err
+	}
+	a.out("%s", caseLine(rec))
+	a.rep.Pending(a.countAsk())
+	return nil
+}
+
+func (a *app) cmdMode(_ context.Context, args []string) error {
+	switch len(args) {
+	case 0:
+	case 1:
+		if err := a.st.SetMode(args[0]); err != nil {
+			return fail("%v", err)
+		}
+	default:
+		return fail("uso: mode [dry-run|manual|auto]")
+	}
+	a.out("modalità: %s", a.st.Mode())
+	return nil
+}
+
+// parseDays: "30d" -> 30 giorni.
+func parseDays(s string) (time.Duration, error) {
+	n, err := strconv.Atoi(strings.TrimSuffix(s, "d"))
+	if err != nil || !strings.HasSuffix(s, "d") || n < 1 {
+		return 0, fmt.Errorf("durata %q non valida (es. 30d)", s)
+	}
+	return time.Duration(n) * 24 * time.Hour, nil
+}
+
+func (a *app) cmdPurge(ctx context.Context, args []string) error {
+	fs := flag.NewFlagSet("purge", flag.ContinueOnError)
+	fs.SetOutput(a.stderr)
+	older := fs.String("older-than", "30d", "età minima nel cestino (es. 30d)")
+	yes := fs.Bool("yes", false, "cancella davvero (serve token con permesso delete)")
+	if err := fs.Parse(args); err != nil || fs.NArg() > 0 {
+		return fail("uso: purge [--older-than 30d] [--yes]")
+	}
+	age, err := parseDays(*older)
+	if err != nil {
+		return fail("%v", err)
+	}
+	ex, err := a.executor()
+	if err != nil {
+		return err
+	}
+	ids, err := ex.Purge(ctx, age, *yes)
+	var skipped *execute.SkippedError
+	if errors.As(err, &skipped) {
+		for _, s := range skipped.Skips {
+			a.out("esclusa: %s (%s)", s.PhotoID, s.Reason)
+		}
+		if _, only := err.(*execute.SkippedError); only {
+			err = nil // solo esclusioni: non e' un errore
+		}
+	}
+	label := "da cancellare"
+	if *yes {
+		label = "cancellata"
+	}
+	for _, id := range ids {
+		a.out("%s: %s %s", label, id, report.PhotoURL(id))
+	}
+	if err == nil && !*yes {
+		if len(ids) == 0 {
+			a.out("nessuna foto da cancellare")
+		} else {
+			a.purgeTask(len(ids))
+		}
+	}
+	if err == nil && *yes && len(ids) > 0 {
+		if terr := a.rep.Task(purgeKey, "DONE", "", ""); terr != nil {
+			a.warn("journal: %v", terr)
+		}
+	}
+	return err
+}

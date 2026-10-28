@@ -39,6 +39,9 @@ type CaseRec struct {
 	Decision decide.Decision
 	ActionID string
 	Updated  time.Time
+	// Live e' la fotografia del caso all'ultima valutazione (evento locale e
+	// snapshot Flickr): la usano plan/show e approve (l'esecutore la rilegge).
+	Live *decide.Case `json:",omitempty"`
 }
 
 // Step e' un passo di un'azione, con stato prima/dopo per l'undo.
