@@ -123,10 +123,10 @@ func (r *Report) Done(a store.Action, c store.CaseRec) {
 	case "done", "undone":
 		err = r.Task(c.ID, "DONE", "", "")
 	case "partial":
-		err = r.Task(c.ID, "DOING", fmt.Sprintf("azione interrotta a metà su %s (azione #%s)", link, a.ID),
+		err = r.switchTo(c.ID, "DOING", fmt.Sprintf("azione interrotta a metà su %s (azione #%s)", link, a.ID),
 			fmt.Sprintf("`flickr-sync undo %s` oppure `flickr-sync retry %s`", a.ID, c.ID))
 	case "undo_partial":
-		err = r.Task(c.ID, "DOING", fmt.Sprintf("annullamento interrotto a metà su %s (azione #%s)", link, a.ID),
+		err = r.switchTo(c.ID, "DOING", fmt.Sprintf("annullamento interrotto a metà su %s (azione #%s)", link, a.ID),
 			fmt.Sprintf("`flickr-sync undo %s`", a.ID))
 	}
 	if err != nil {
@@ -206,7 +206,11 @@ func (r *Report) appendToday(text string) error {
 
 var (
 	propLine = regexp.MustCompile(`^[ \t]+[^\s:]+:: `)
-	headLine = regexp.MustCompile(`^([ \t]*- )(TODO|DOING|DONE) `)
+	// Righe di :LOGBOOK: che Logseq aggiunge quando si usa il timer su un
+	// blocco (":LOGBOOK:", "CLOCK: [...]", ":END:"): di norma stanno dopo le
+	// proprieta', ma possono trovarsi fra la prima riga e le proprieta'.
+	logbookLine = regexp.MustCompile(`^[ \t]+(:LOGBOOK:|:END:|CLOCK: )`)
+	headLine    = regexp.MustCompile(`^([ \t]*- )(TODO|DOING|DONE) `)
 )
 
 // found e' un blocco attivita' esistente.
@@ -219,7 +223,8 @@ type found struct {
 
 // find cerca il blocco piu' recente con "flickr-sync:: key" (oggi, poi a
 // ritroso per lookback giorni; nel file vince l'ultimo). La proprieta' deve
-// essere indentata e far parte di un blocco "- TODO|DOING|DONE ...".
+// essere indentata e far parte di un blocco "- TODO|DOING|DONE ...": risalendo
+// si saltano altre proprieta' e le righe :LOGBOOK: di Logseq (vedi logbookLine).
 func (r *Report) find(key string) (*found, error) {
 	want := "flickr-sync:: " + key
 	day := r.now()
@@ -239,7 +244,8 @@ func (r *Report) find(key string) (*found, error) {
 				continue
 			}
 			h := j - 1
-			for h >= 0 && propLine.MatchString(strings.TrimRight(lines[h], "\r\n")) {
+			for h >= 0 && (propLine.MatchString(strings.TrimRight(lines[h], "\r\n")) ||
+				logbookLine.MatchString(lines[h])) {
 				h--
 			}
 			if h < 0 {
@@ -282,6 +288,22 @@ func (r *Report) Task(key, marker, text, cmd string) error {
 		return nil
 	}
 	return r.appendToday(fmt.Sprintf("- %s flickr-sync: %s\n\tflickr-sync:: %s\n\tcomando:: %s\n", marker, text, key, cmd))
+}
+
+// switchTo: se il blocco aperto di key ha un altro marcatore (es. TODO
+// "decidere su" e ora l'azione e' interrotta) lo chiude (DONE) e ne appende
+// uno nuovo col testo giusto; con lo stesso marcatore non fa nulla.
+func (r *Report) switchTo(key, marker, text, cmd string) error {
+	f, err := r.find(key)
+	if err != nil {
+		return err
+	}
+	if f != nil && f.marker != "DONE" && f.marker != marker {
+		if err := r.Task(key, "DONE", "", ""); err != nil {
+			return err
+		}
+	}
+	return r.Task(key, marker, text, cmd)
 }
 
 // rewrite sostituisce il file atomicamente mantenendone i permessi.

@@ -218,12 +218,27 @@ func TestDoneMarksTaskDoneAndPartialDoing(t *testing.T) {
 	c := store.CaseRec{ID: base, Base: base, Decision: decide.Decision{Kind: decide.ReplaceOriginal, ReplaceTarget: "1"}}
 	r.Done(store.Action{ID: "a0002", CaseID: base, Status: "partial"}, c)
 	got := read(t, filepath.Join(dir, "2026_10_28.md"))
-	if !strings.HasPrefix(got, "- DOING flickr-sync: decidere") || !strings.Contains(got, "azione interrotta a metà") {
+	if !strings.HasPrefix(got, "- DONE flickr-sync: decidere") || !strings.Contains(got, "- DOING flickr-sync: azione interrotta a metà") {
 		t.Fatalf("%q", got)
 	}
 	r.Done(store.Action{ID: "a0002", CaseID: base, Status: "undone"}, c)
 	got = read(t, filepath.Join(dir, "2026_10_28.md"))
-	if !strings.HasPrefix(got, "- DONE flickr-sync: decidere") || !strings.Contains(got, "annullata l'azione su") {
+	if strings.Contains(got, "- DOING") || !strings.Contains(got, "- DONE flickr-sync: azione interrotta") || !strings.Contains(got, "annullata l'azione su") {
+		t.Fatalf("%q", got)
+	}
+}
+
+func TestTaskSkipsLogbookLines(t *testing.T) {
+	// Logseq, quando l'utente fa partire il timer su un blocco, puo'
+	// inserire :LOGBOOK: ... :END: fra la prima riga e le proprieta'.
+	r, _, dir := setup(t)
+	p := filepath.Join(dir, "2026_10_28.md")
+	content := "- DOING flickr-sync: x\n\t:LOGBOOK:\n\tCLOCK: [2026-10-28 Wed 09:00:00]\n\t:END:\n\tflickr-sync:: X\n\tcomando:: c\n"
+	os.WriteFile(p, []byte(content), 0o644)
+	if err := r.Task("X", "DONE", "", ""); err != nil {
+		t.Fatal(err)
+	}
+	if got := read(t, p); got != strings.Replace(content, "- DOING", "- DONE", 1) {
 		t.Fatalf("%q", got)
 	}
 }

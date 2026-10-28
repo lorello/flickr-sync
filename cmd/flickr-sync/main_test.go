@@ -20,6 +20,7 @@ import (
 	"time"
 
 	"flickrsync/internal/flickr"
+	"flickrsync/internal/local"
 	"flickrsync/internal/store"
 )
 
@@ -42,6 +43,7 @@ type fphoto struct {
 	Public          bool
 	Views, Faves    int
 	Tags            []ftag
+	Posted          int64 // 0 = 1757780000
 }
 
 type fakeFlickr struct {
@@ -55,6 +57,7 @@ type fakeFlickr struct {
 	authFail bool
 	failInfo map[string]bool // getInfo fallisce (errore per foto, non di auth)
 	nextTag  int
+	calls    map[string]int
 }
 
 func newFakeFlickr(t *testing.T) *fakeFlickr {
@@ -124,6 +127,10 @@ func (f *fakeFlickr) serve(w http.ResponseWriter, r *http.Request) {
 	r.ParseForm()
 	q := r.Form
 	m := q.Get("method")
+	if f.calls == nil {
+		f.calls = map[string]int{}
+	}
+	f.calls[m]++
 	enc := json.NewEncoder(w)
 	if f.authFail {
 		enc.Encode(map[string]any{"stat": "fail", "code": 98, "message": "Invalid auth token"})
@@ -138,7 +145,7 @@ func (f *fakeFlickr) serve(w http.ResponseWriter, r *http.Request) {
 			ids = append(ids, id)
 		}
 		sort.Strings(ids)
-		var list []any
+		list := []any{}
 		for _, id := range ids {
 			list = append(list, map[string]any{"id": id, "title": f.photos[id].Title, "dateupload": "1757780000"})
 		}
@@ -156,11 +163,15 @@ func (f *fakeFlickr) serve(w http.ResponseWriter, r *http.Request) {
 		if p.Public {
 			pub = 1
 		}
+		posted := p.Posted
+		if posted == 0 {
+			posted = 1757780000
+		}
 		enc.Encode(ok(map[string]any{"photo": map[string]any{
 			"id": p.ID, "owner": map[string]any{"nsid": owner}, "originalformat": "jpg", "views": fmt.Sprint(p.Views),
 			"title": map[string]any{"_content": p.Title}, "description": map[string]any{"_content": p.Desc},
 			"visibility": map[string]any{"ispublic": pub, "isfriend": 0, "isfamily": 0},
-			"dates":      map[string]any{"taken": "2026-09-13 18:23:29", "takengranularity": "0", "posted": "1757780000", "lastupdate": "1757780000"},
+			"dates":      map[string]any{"taken": "2026-09-13 18:23:29", "takengranularity": "0", "posted": fmt.Sprint(posted), "lastupdate": "1757780000"},
 			"comments":   map[string]any{"_content": "0"},
 			"notes":      map[string]any{"note": []any{}},
 			"people":     map[string]any{"haspeople": 0},
@@ -662,5 +673,291 @@ func TestScanRewrittenErrorRetriedNextRun(t *testing.T) {
 	h.mustRun("scan")
 	if c := h.caseRec(base); c.Status != "pending" || c.Decision.Row != 7 {
 		t.Fatalf("%+v", c)
+	}
+}
+
+// ---- fix round 1 ----
+
+func (f *fakeFlickr) callCount(m string) int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.calls[m]
+}
+
+// row5Done: originale con statistiche, copia ~2 mai caricata -> replace (riga 5) eseguito.
+func (h *harness) row5Done() {
+	h.t.Helper()
+	h.f.add(fphoto{ID: "100", Title: base, Public: true, Views: 4})
+	h.f.files["100"] = []byte("OLDPIXELS")
+	h.file(base+"~2.jpg", []byte("copy2"), t0.Add(-48*time.Hour))
+	h.mustRun("mode", "manual")
+	h.mustRun("scan")
+	h.mustRun("approve", base)
+	if c := h.caseRec(base); c.Status != "done" {
+		h.t.Fatalf("fixture %+v", c)
+	}
+}
+
+func TestScanReopensDoneCaseOnNewCopy(t *testing.T) {
+	h := newHarness(t)
+	h.row5Done()
+	h.mustRun("scan", "--backlog") // stesso evento: resta done
+	if c := h.caseRec(base); c.Status != "done" {
+		t.Fatalf("evento vecchio rivalutato: %+v", c)
+	}
+	h.f.resetWrites()
+	h.file(base+"~3.jpg", []byte("copy3"), t0.Add(-30*time.Hour))
+	h.mustRun("scan")
+	c := h.caseRec(base)
+	if c.Status != "pending" || c.Decision.Row != 5 || c.Live.Event.File.Name.Copy != 3 || c.ActionID != "a0001" {
+		t.Fatalf("caso non riaperto: %+v", c)
+	}
+	if len(h.f.writeCalls()) != 0 {
+		t.Fatal("manual ha scritto")
+	}
+}
+
+func TestScanUndoneNewEditBecomesAsk(t *testing.T) {
+	h := newHarness(t)
+	h.row1()
+	h.mustRun("mode", "auto")
+	h.mustRun("scan")
+	h.mustRun("undo", "a0001")
+	h.f.resetWrites()
+	h.notes = nil
+	h.f.add(fphoto{ID: "300", Title: base + "~3", Public: true})
+	h.file(base+"~3.jpg", []byte("copy3"), t0.Add(-30*time.Hour))
+	out := h.mustRun("scan")
+	c := h.caseRec(base)
+	if c.Status != "ask" || c.Decision.Kind != 5 || c.Live.Event.File.Name.Copy != 3 {
+		t.Fatalf("%q %+v", out, c)
+	}
+	if w := h.f.writeCalls(); len(w) != 0 {
+		t.Fatalf("scritture in auto dopo undo: %v", w)
+	}
+	if !strings.Contains(h.journalToday(), "- TODO flickr-sync: decidere su") {
+		t.Fatalf("journal %q", h.journalToday())
+	}
+	if len(h.notes) != 1 || !strings.Contains(h.notes[0], "1 decisioni in attesa") {
+		t.Fatalf("notifiche %q", h.notes)
+	}
+}
+
+func TestRetryPicksNewestLocalFile(t *testing.T) {
+	h := newHarness(t)
+	h.row5Done()
+	h.file(base+"~3.jpg", []byte("copy3"), t0.Add(-30*time.Hour))
+	out := h.mustRun("retry", base)
+	c := h.caseRec(base)
+	if c.Live.Event.File.Name.Copy != 3 || c.Status != "pending" {
+		t.Fatalf("%q %+v", out, c)
+	}
+}
+
+func TestNothingYetReevaluatedThenExpires(t *testing.T) {
+	h := newHarness(t)
+	h.file(base+"~2.jpg", []byte("copy"), t0.Add(-time.Hour))
+	out := h.mustRun("scan")
+	if c := h.caseRec(base); c.Status != "nothing-yet" {
+		t.Fatalf("%q %+v", out, c)
+	}
+	// arrivano originale e copia: il caso si rivaluta da solo
+	h.f.add(fphoto{ID: "100", Title: base, Public: true})
+	h.f.add(fphoto{ID: "200", Title: base + "~2", Public: true})
+	h.now = t0.Add(3 * time.Hour)
+	h.mustRun("scan")
+	if c := h.caseRec(base); c.Status != "pending" || c.Decision.Row != 1 {
+		t.Fatalf("%+v", c)
+	}
+
+	// altro file, mai su Flickr: dopo 7 giorni dalla mtime diventa skipped
+	other := "PXL_20260914_101010100"
+	h.file(other+"~2.jpg", []byte("c"), t0.Add(-time.Hour))
+	h.mustRun("scan")
+	if c := h.caseRec(other); c.Status != "nothing-yet" {
+		t.Fatalf("%+v", c)
+	}
+	h.now = t0.Add(8 * 24 * time.Hour)
+	h.mustRun("scan")
+	if c := h.caseRec(other); c.Status != "skipped" {
+		t.Fatalf("%+v", c)
+	}
+}
+
+func TestRow6StaysFinalSkipped(t *testing.T) {
+	h := newHarness(t)
+	h.f.add(fphoto{ID: "200", Title: base + "~2", Public: true})
+	h.file(base+"~2.jpg", []byte("copy"), t0.Add(-time.Hour))
+	h.mustRun("scan")
+	if c := h.caseRec(base); c.Status != "skipped" || c.Decision.Row != 6 {
+		t.Fatalf("%+v", c)
+	}
+}
+
+func TestRewrittenCopyEvaluatedAsCopy(t *testing.T) {
+	h := newHarness(t)
+	h.f.add(fphoto{ID: "100", Title: base, Public: true})
+	h.f.add(fphoto{ID: "200", Title: base + "~2", Public: true})
+	h.f.files["100"] = synthJPEG(t, 0)
+	h.file(base+"~2.jpg", synthJPEG(t, 1), t0.Add(-48*time.Hour))
+	h.mustRun("scan")
+	h.mustRun("decide", base, "skip") // fuori dai piedi il primo evento
+	h.mustRun("mode", "auto")
+	h.f.resetWrites()
+	h.file(base+"~2.jpg", synthJPEG(t, 1), t0.Add(-30*time.Hour)) // ~2 riscritta
+	h.mustRun("scan")
+	for _, w := range h.f.writeCalls() {
+		if w == "replace 100" {
+			t.Fatalf("X sostituita coi pixel di ~2: %v", h.f.writeCalls())
+		}
+	}
+	// caso skipped dall'utente: resta tale
+	if c := h.caseRec(base); c.Status != "skipped" {
+		t.Fatalf("%+v", c)
+	}
+}
+
+func TestRewrittenCopyNewCaseUsesCopyRow(t *testing.T) {
+	h := newHarness(t)
+	h.f.add(fphoto{ID: "100", Title: base, Public: true})
+	h.f.add(fphoto{ID: "200", Title: base + "~2", Public: true})
+	h.f.files["100"] = synthJPEG(t, 0)
+	other := "PXL_20260914_101010100"
+	h.file(other+".jpg", []byte("x"), t0.Add(-48*time.Hour))
+	h.mustRun("scan", "--backlog")                                // stato iniziale senza la ~2
+	h.file(base+"~2.jpg", synthJPEG(t, 1), t0.Add(-48*time.Hour)) // compare
+	p := filepath.Join(h.source, "Camera", base+"~2.jpg")
+	s := h.store()
+	files, _ := s.Files()
+	files[p] = local.FileState{Size: 1, ModTime: t0.Add(-72 * time.Hour)} // nota ma diversa -> Diff: Rewritten
+	s.SaveFiles(files)
+	h.mustRun("scan")
+	c := h.caseRec(base)
+	if c.Decision.Row == 7 || c.Decision.Kind != 3 || c.Live.Event.Kind != local.CopyAppeared {
+		t.Fatalf("%+v %+v", c.Decision, c.Live.Event)
+	}
+}
+
+func TestWaitFileVanishedSkipped(t *testing.T) {
+	h := newHarness(t)
+	h.f.add(fphoto{ID: "100", Title: base, Public: true, Views: 7})
+	p := h.file(base+"~2.jpg", []byte("copy"), t0.Add(-time.Hour))
+	h.mustRun("scan")
+	os.Remove(p)
+	out := h.mustRun("scan")
+	c := h.caseRec(base)
+	if c.Status != "skipped" || c.Decision.Reason != "file locale sparito" || strings.Count(out, base) != 1 {
+		t.Fatalf("%q %+v", out, c)
+	}
+}
+
+func TestStateChangeClosesOldBlock(t *testing.T) {
+	h := newHarness(t)
+	h.f.add(fphoto{ID: "100", Title: base, Public: true, Views: 7})
+	h.f.files["100"] = []byte("OLD")
+	h.file(base+"~2.jpg", []byte("copy"), t0.Add(-time.Hour))
+	h.mustRun("mode", "manual")
+	h.mustRun("scan")
+	h.now = t0.Add(25 * time.Hour)
+	h.mustRun("scan") // wait -> pending
+	all := ""
+	for _, d := range []time.Time{t0, h.now} {
+		b, _ := os.ReadFile(filepath.Join(h.journal, d.Local().Format("2006_01_02")+".md"))
+		all += string(b)
+	}
+	if !strings.Contains(all, "- DONE flickr-sync: in attesa della copia") || strings.Contains(all, "- DOING") {
+		t.Fatalf("journal %q", all)
+	}
+	if !strings.Contains(all, "- TODO flickr-sync: 1 casi pronti da approvare\n\tflickr-sync:: approve\n\tcomando:: `flickr-sync plan` / `flickr-sync approve --next 3`\n") {
+		t.Fatalf("approve task %q", all)
+	}
+	h.mustRun("approve", "--next", "3")
+	if !strings.Contains(h.journalToday(), "- DONE flickr-sync: 1 casi pronti da approvare") {
+		t.Fatalf("approve non chiuso %q", h.journalToday())
+	}
+}
+
+func TestAskToPendingReplacesBlock(t *testing.T) {
+	h := newHarness(t)
+	h.f.add(fphoto{ID: "100", Title: base, Public: true, Views: 12})
+	h.f.add(fphoto{ID: "200", Title: base + "~2", Views: 3})
+	h.file(base+"~2.jpg", []byte("copy"), t0.Add(-48*time.Hour))
+	h.mustRun("scan")
+	h.f.mu.Lock()
+	h.f.photos["100"].Views = 0
+	h.f.mu.Unlock()
+	h.mustRun("retry", base)
+	if c := h.caseRec(base); c.Status != "pending" {
+		t.Fatalf("%+v", c)
+	}
+	if j := h.journalToday(); !strings.Contains(j, "- DONE flickr-sync: decidere su") || strings.Contains(j, "- TODO flickr-sync: decidere") {
+		t.Fatalf("%q", j)
+	}
+}
+
+func TestAutoScanExecutesOnlyThisRun(t *testing.T) {
+	h := newHarness(t)
+	h.row1()
+	h.mustRun("scan") // dry-run: pending da prima
+	out := h.mustRun("mode", "auto")
+	if !strings.Contains(out, "1 casi pending") {
+		t.Fatalf("mode auto %q", out)
+	}
+	h.mustRun("scan")
+	if w := h.f.writeCalls(); len(w) != 0 {
+		t.Fatalf("eseguito un caso pending vecchio: %v", w)
+	}
+}
+
+func TestPurgeReminderSkipsRestoredAndClosesTask(t *testing.T) {
+	h := newHarness(t)
+	h.row1()
+	h.mustRun("mode", "manual")
+	h.mustRun("scan")
+	h.mustRun("approve", base)
+	h.now = t0.Add(40 * 24 * time.Hour)
+	h.mustRun("scan")
+	if !strings.Contains(h.journalToday(), "- TODO flickr-sync: cancellare definitivamente 1 foto dal cestino") {
+		t.Fatalf("%q", h.journalToday())
+	}
+	// ripristinata a mano: niente piu' tag cestino
+	h.f.mu.Lock()
+	h.f.photos["100"].Tags = nil
+	h.f.photos["100"].Public = true
+	h.f.mu.Unlock()
+	out := h.mustRun("purge")
+	if !strings.Contains(out, "nessuna foto da cancellare") || !strings.Contains(h.journalToday(), "- DONE flickr-sync: cancellare definitivamente") {
+		t.Fatalf("%q %q", out, h.journalToday())
+	}
+	h.now = h.now.Add(24 * time.Hour)
+	h.mustRun("scan")
+	if strings.Contains(h.journalToday(), "flickr-sync:: purge") {
+		t.Fatalf("promemoria per foto ripristinata: %q", h.journalToday())
+	}
+}
+
+func TestBacklogRewrittenNotModifiedAfterUpload(t *testing.T) {
+	h := newHarness(t)
+	h.f.add(fphoto{ID: "100", Title: base, Public: true, Posted: taken.Add(96 * time.Hour).Unix()})
+	h.f.files["100"] = synthJPEG(t, 0)
+	h.file(base+".jpg", synthJPEG(t, 1), taken.Add(72*time.Hour)) // dopo lo scatto, prima dell'upload
+	h.mustRun("scan")
+	if c := h.caseRec(base); c.Status != "skipped" {
+		t.Fatalf("%+v", c)
+	}
+	if n := h.f.callCount("flickr.photos.getSizes"); n != 0 {
+		t.Fatalf("download dell'originale inutile: %d", n)
+	}
+}
+
+func TestStatusAndPlanShowNothingYet(t *testing.T) {
+	h := newHarness(t)
+	h.file(base+"~2.jpg", []byte("copy"), t0.Add(-time.Hour))
+	h.mustRun("scan")
+	if out := h.mustRun("status"); !strings.Contains(out, "nothing-yet=1") {
+		t.Fatalf("%q", out)
+	}
+	if out := h.mustRun("plan"); !strings.Contains(out, base+"  nothing-yet  riga -  nulla") {
+		t.Fatalf("%q", out)
 	}
 }

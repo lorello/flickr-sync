@@ -405,3 +405,24 @@ func (s *Store) SetNotifyCount(n int) error {
 	defer s.mu.Unlock()
 	return s.saveJSON("notify.json", struct{ Count int }{n})
 }
+
+// ---- purge.json ----
+
+// PurgeSkips ritorna le foto che l'ultimo purge ha escluso (id -> motivo):
+// il promemoria del cestino non le conta.
+func (s *Store) PurgeSkips() map[string]string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var v struct{ Skips map[string]string }
+	_ = s.loadJSON("purge.json", &v)
+	if v.Skips == nil {
+		v.Skips = map[string]string{}
+	}
+	return v.Skips
+}
+
+func (s *Store) SetPurgeSkips(m map[string]string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.saveJSON("purge.json", struct{ Skips map[string]string }{m})
+}

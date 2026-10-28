@@ -194,3 +194,19 @@ func TestStoreActionsListsLatestSorted(t *testing.T) {
 		t.Fatalf("%+v %v", got, err)
 	}
 }
+
+func TestPurgeSkipsRoundTrip(t *testing.T) {
+	s, err := Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(s.PurgeSkips()) != 0 {
+		t.Fatal("non vuoto")
+	}
+	if err := s.SetPurgeSkips(map[string]string{"1": "tag guard"}); err != nil {
+		t.Fatal(err)
+	}
+	if s.PurgeSkips()["1"] != "tag guard" {
+		t.Fatal(s.PurgeSkips())
+	}
+}
