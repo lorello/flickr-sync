@@ -317,6 +317,27 @@ func (s *Store) Action(id string) (Action, error) {
 	return a, nil
 }
 
+// Actions ritorna l'ultima versione di ogni azione, ordinate per ID.
+func (s *Store) Actions() ([]Action, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	m, _, err := s.readActions()
+	if err != nil {
+		return nil, err
+	}
+	out := make([]Action, 0, len(m))
+	for _, a := range m {
+		out = append(out, a)
+	}
+	sort.Slice(out, func(i, j int) bool { return actionNum(out[i].ID) < actionNum(out[j].ID) })
+	return out, nil
+}
+
+func actionNum(id string) int {
+	n, _ := strconv.Atoi(strings.TrimPrefix(id, "a"))
+	return n
+}
+
 // NextActionID non prende lock propri: il CLI tiene Lock() per tutto il
 // comando, quindi NextActionID+AppendAction non possono correre in parallelo.
 // "a" + (max numero nel log + 1), almeno 4 cifre.

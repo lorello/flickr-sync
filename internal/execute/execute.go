@@ -1,0 +1,910 @@
+// Package execute applica su Flickr le decisioni di decide: ri-decide con dati
+// vivi, registra ogni passo nel log azioni prima e dopo (per l'undo), fa il
+// backup dell'originale prima di ogni replace e non cancella mai nulla
+// (il cestino e' privacy + tag; la cancellazione e' solo Purge manuale).
+// Il lock dello store lo tiene il CLI per tutto il comando.
+package execute
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"sort"
+	"strings"
+	"time"
+
+	"flickrsync/internal/decide"
+	"flickrsync/internal/flickr"
+	"flickrsync/internal/store"
+)
+
+// Flickr e' il sottoinsieme del client usato dall'esecutore.
+type Flickr interface {
+	Snapshot(ctx context.Context, id string) (flickr.Snapshot, error)
+	DownloadOriginal(ctx context.Context, s flickr.Snapshot) ([]byte, error)
+	CheckPerms(ctx context.Context) (string, error)
+	Replace(ctx context.Context, id string, jpeg []byte) error
+	SetPerms(ctx context.Context, id string, p flickr.Privacy) error
+	SetMeta(ctx context.Context, id, title, desc string) error
+	AddTags(ctx context.Context, id string, raw []string) error
+	RemoveTag(ctx context.Context, tagID string) error
+	SetDates(ctx context.Context, id string, taken time.Time, granularity string) error
+	SetGeo(ctx context.Context, id string, g flickr.Geo) error
+	RemoveGeo(ctx context.Context, id string) error
+	AddPerson(ctx context.Context, id, nsid string) error
+	RemovePerson(ctx context.Context, id, nsid string) error
+	Delete(ctx context.Context, id string) error
+}
+
+var _ Flickr = (*flickr.Client)(nil)
+
+// Reporter riceve le azioni concluse (done, partial, undone, undo_partial).
+type Reporter interface {
+	Done(a store.Action, c store.CaseRec)
+}
+
+type Executor struct {
+	F   Flickr
+	S   *store.Store
+	R   Reporter
+	Now func() time.Time
+}
+
+// ErrNeedsDecision: i dati vivi non permettono di procedere senza l'utente;
+// il caso e' stato messo in "ask".
+var ErrNeedsDecision = errors.New("serve una decisione")
+
+const (
+	ReasonChanged = "decisione cambiata con dati aggiornati"
+	errNoDelete   = "serve token con permesso delete: rilanciare authorize con perms=delete"
+	trashPrefix   = "flickrsync:trash="
+	purgeCaseID   = "purge"
+)
+
+// Valori salvati in Step.Before/After.
+type metaVal struct{ Title, Description string }
+
+type datesVal struct {
+	Taken       time.Time
+	Granularity string
+}
+
+type replaceBefore struct {
+	Backup, Meta string // path assoluti in BackupDir
+	Taken        time.Time
+	Granularity  string
+	Geo          *flickr.Geo
+}
+
+type replaceAfter struct{ Source string }
+
+// askErr interrompe l'esecuzione mettendo il caso in "ask".
+type askErr struct{ reason string }
+
+func (e *askErr) Error() string { return ErrNeedsDecision.Error() + ": " + e.reason }
+func (e *askErr) Unwrap() error { return ErrNeedsDecision }
+
+// run e' lo stato di un'esecuzione.
+type run struct {
+	e        *Executor
+	ctx      context.Context
+	a        store.Action
+	appended bool
+	snaps    map[string]flickr.Snapshot
+}
+
+// Execute esegue la decisione di c dopo averla ri-verificata con Snapshot
+// freschi di tutte le foto di live (live puo' essere vecchio).
+func (e *Executor) Execute(ctx context.Context, c store.CaseRec, live decide.Case) (store.Action, error) {
+	switch c.Decision.Kind {
+	case decide.ReplaceOriginal, decide.KeepCopyTrashOriginal, decide.ReplaceOriginalTrashCopy:
+	default:
+		return store.Action{}, fmt.Errorf("caso %s: decisione non eseguibile (kind %d)", c.ID, c.Decision.Kind)
+	}
+	fresh, snaps, err := e.refresh(ctx, live)
+	if err != nil {
+		return store.Action{}, fmt.Errorf("caso %s: rilettura foto: %w", c.ID, err)
+	}
+	d := decide.Decide(fresh)
+	if !sameDecision(d, c.Decision) {
+		d.Reason = ReasonChanged
+		c.Decision = d
+		return store.Action{}, e.putCase(c, "ask", &askErr{ReasonChanged})
+	}
+
+	id, err := e.S.NextActionID()
+	if err != nil {
+		return store.Action{}, err
+	}
+	r := &run{e: e, ctx: ctx, snaps: snaps,
+		a: store.Action{ID: id, CaseID: c.ID, Status: "running", At: e.Now()}}
+
+	switch d.Kind {
+	case decide.KeepCopyTrashOriginal:
+		err = r.keepCopy(c.Base, d)
+	case decide.ReplaceOriginal:
+		err = r.replace(d.ReplaceTarget, fresh.Event.File.Path)
+	case decide.ReplaceOriginalTrashCopy:
+		err = r.replaceTrashCopy(fresh, d)
+	}
+	return r.finish(c, err)
+}
+
+func (r *run) finish(c store.CaseRec, err error) (store.Action, error) {
+	e := r.e
+	var ask *askErr
+	caseStatus := "done"
+	switch {
+	case errors.As(err, &ask):
+		caseStatus = "ask"
+		c.Decision.Reason = ask.reason
+	case err != nil:
+		caseStatus = "partial"
+	}
+	if !r.appended {
+		// nessuna scrittura tentata
+		if ask != nil {
+			return store.Action{}, e.putCase(c, caseStatus, err)
+		}
+		return store.Action{}, err // caso invariato
+	}
+	r.a.Status = "done"
+	if err != nil {
+		r.a.Status = "partial"
+	}
+	if aerr := e.S.AppendAction(r.a); aerr != nil {
+		err = errors.Join(err, fmt.Errorf("log azioni: %w", aerr))
+	}
+	c.ActionID = r.a.ID
+	err = e.putCase(c, caseStatus, err)
+	if e.R != nil {
+		e.R.Done(r.a, c)
+	}
+	return r.a, err
+}
+
+func (e *Executor) putCase(c store.CaseRec, status string, err error) error {
+	c.Status, c.Updated = status, e.Now()
+	if perr := e.S.PutCase(c); perr != nil {
+		return errors.Join(err, fmt.Errorf("salvataggio caso: %w", perr))
+	}
+	return err
+}
+
+// step registra il passo (Done=false), lo esegue, poi lo segna Done.
+func (r *run) step(op, photoID string, before, after any, fn func() error) error {
+	b, err := json.Marshal(before)
+	if err != nil {
+		return err
+	}
+	a, err := json.Marshal(after)
+	if err != nil {
+		return err
+	}
+	r.a.Steps = append(r.a.Steps, store.Step{Op: op, PhotoID: photoID, Before: b, After: a})
+	if err := r.e.S.AppendAction(r.a); err != nil {
+		r.a.Steps = r.a.Steps[:len(r.a.Steps)-1]
+		return fmt.Errorf("log azioni prima di %s: %w", op, err)
+	}
+	r.appended = true
+	if err := fn(); err != nil {
+		return fmt.Errorf("%s su %s: %w", op, photoID, err)
+	}
+	r.a.Steps[len(r.a.Steps)-1].Done = true
+	if err := r.e.S.AppendAction(r.a); err != nil {
+		return fmt.Errorf("log azioni dopo %s (passo eseguito su Flickr): %w", op, err)
+	}
+	return nil
+}
+
+func (e *Executor) refresh(ctx context.Context, live decide.Case) (decide.Case, map[string]flickr.Snapshot, error) {
+	snaps := map[string]flickr.Snapshot{}
+	get := func(old flickr.Snapshot) (flickr.Snapshot, error) {
+		s, err := e.F.Snapshot(ctx, old.ID)
+		if err != nil {
+			return s, err
+		}
+		snaps[s.ID] = s
+		return s, nil
+	}
+	out := live
+	out.Now = e.Now()
+	out.Originals = nil
+	for _, o := range live.Originals {
+		s, err := get(o)
+		if err != nil {
+			return out, nil, err
+		}
+		out.Originals = append(out.Originals, s)
+	}
+	out.Copies = map[int][]flickr.Snapshot{}
+	for n, ss := range live.Copies {
+		for _, o := range ss {
+			s, err := get(o)
+			if err != nil {
+				return out, nil, err
+			}
+			out.Copies[n] = append(out.Copies[n], s)
+		}
+	}
+	return out, snaps, nil
+}
+
+func sameSet(a, b []string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	x, y := append([]string(nil), a...), append([]string(nil), b...)
+	sort.Strings(x)
+	sort.Strings(y)
+	for i := range x {
+		if x[i] != y[i] {
+			return false
+		}
+	}
+	return true
+}
+
+func sameDecision(a, b decide.Decision) bool {
+	return a.Kind == b.Kind && a.ReplaceTarget == b.ReplaceTarget && a.CopyMetaFrom == b.CopyMetaFrom &&
+		sameSet(a.Keep, b.Keep) && sameSet(a.Trash, b.Trash)
+}
+
+func hasGuardTag(s flickr.Snapshot) bool {
+	for _, t := range s.Tags {
+		if strings.HasPrefix(strings.ToLower(t.Raw), "guard:") {
+			return true
+		}
+	}
+	return false
+}
+
+func isHidden(s flickr.Snapshot) bool {
+	for _, t := range s.Tags {
+		if strings.EqualFold(t.Raw, "guard:hidden") || strings.EqualFold(t.Raw, "guard:review") {
+			return true
+		}
+	}
+	return false
+}
+
+// widens: p rende visibile la foto a qualcuno che con cur non la vede.
+func widens(p, cur flickr.Privacy) bool {
+	return (p.Public && !cur.Public) || (p.Friend && !cur.Friend) || (p.Family && !cur.Family)
+}
+
+func excludedTag(raw string) bool {
+	l := strings.ToLower(raw)
+	return strings.HasPrefix(l, "flickrsync:") || strings.HasPrefix(l, "guard:")
+}
+
+func geoEq(a, b *flickr.Geo) bool {
+	if a == nil || b == nil {
+		return a == b
+	}
+	return *a == *b
+}
+
+// keepCopy: metadati dall'originale alla copia (privacy per ultima), poi cestino.
+func (r *run) keepCopy(caseBase string, d decide.Decision) error {
+	if len(d.Keep) != 1 {
+		return &askErr{"decisione senza un'unica copia da tenere"}
+	}
+	orig, ok1 := r.snaps[d.CopyMetaFrom]
+	cp, ok2 := r.snaps[d.Keep[0]]
+	if !ok1 || !ok2 {
+		return &askErr{"foto della decisione non trovate nei dati aggiornati"}
+	}
+	if cp.Privacy != orig.Privacy && isHidden(cp) && widens(orig.Privacy, cp.Privacy) {
+		return &askErr{"copia nascosta da flickr-guard: non la si rende piu' visibile"}
+	}
+	ctx, F := r.ctx, r.e.F
+
+	title, desc := cp.Title, cp.Description
+	if orig.Title != "" && orig.Title != caseBase {
+		title = orig.Title
+	}
+	if orig.Description != "" {
+		desc = orig.Description
+	}
+	if title != cp.Title || desc != cp.Description {
+		if err := r.step("set_meta", cp.ID, metaVal{cp.Title, cp.Description}, metaVal{title, desc},
+			func() error { return F.SetMeta(ctx, cp.ID, title, desc) }); err != nil {
+			return err
+		}
+	}
+
+	present := map[string]bool{}
+	for _, t := range cp.Tags {
+		present[strings.ToLower(t.Raw)] = true
+	}
+	var missing []string
+	for _, t := range orig.Tags {
+		l := strings.ToLower(t.Raw)
+		if t.Raw == "" || excludedTag(t.Raw) || present[l] {
+			continue
+		}
+		present[l] = true
+		missing = append(missing, t.Raw)
+	}
+	if len(missing) > 0 {
+		if err := r.step("add_tags", cp.ID, []string{}, missing,
+			func() error { return F.AddTags(ctx, cp.ID, missing) }); err != nil {
+			return err
+		}
+	}
+
+	if orig.Geo != nil && !geoEq(orig.Geo, cp.Geo) {
+		g := *orig.Geo
+		if err := r.step("set_geo", cp.ID, cp.Geo, orig.Geo,
+			func() error { return F.SetGeo(ctx, cp.ID, g) }); err != nil {
+			return err
+		}
+	}
+
+	onCopy := map[string]bool{}
+	for _, p := range cp.People {
+		onCopy[p] = true
+	}
+	for _, p := range orig.People {
+		if onCopy[p] {
+			continue
+		}
+		p := p
+		if err := r.step("add_person", cp.ID, nil, p,
+			func() error { return F.AddPerson(ctx, cp.ID, p) }); err != nil {
+			return err
+		}
+	}
+
+	if cp.Privacy != orig.Privacy {
+		if err := r.step("set_perms", cp.ID, cp.Privacy, orig.Privacy,
+			func() error { return F.SetPerms(ctx, cp.ID, orig.Privacy) }); err != nil {
+			return err
+		}
+	}
+
+	for _, id := range d.Trash {
+		if err := r.trash(id); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// trash: statistiche rilette subito prima; privata + tag. Se il tag fallisce
+// dopo aver cambiato la privacy, si prova a rimetterla com'era.
+func (r *run) trash(id string) error {
+	ctx, F := r.ctx, r.e.F
+	s, err := F.Snapshot(ctx, id)
+	if err != nil {
+		return fmt.Errorf("rilettura %s prima del cestino: %w", id, err)
+	}
+	if s.Stats.Any() {
+		return &askErr{fmt.Sprintf("la foto %s da cestinare ha ora statistiche", id)}
+	}
+	tag := trashPrefix + r.e.Now().Format("2006-01-02")
+	return r.step("trash", id, s.Privacy, tag, func() error {
+		changed := s.Privacy != (flickr.Privacy{})
+		if changed {
+			if err := F.SetPerms(ctx, id, flickr.Privacy{}); err != nil {
+				return err
+			}
+		}
+		if err := F.AddTags(ctx, id, []string{tag}); err != nil {
+			if changed {
+				if rb := F.SetPerms(ctx, id, s.Privacy); rb != nil {
+					return fmt.Errorf("%w; ripristino privacy fallito: %v", err, rb)
+				}
+			}
+			return err
+		}
+		return nil
+	})
+}
+
+func (r *run) replaceTrashCopy(live decide.Case, d decide.Decision) error {
+	if len(d.Trash) == 0 {
+		return &askErr{"decisione senza copia da cestinare"}
+	}
+	if top := r.snaps[d.Trash[0]]; top.Title != live.Event.File.Name.Title {
+		return &askErr{fmt.Sprintf("il file locale %s non corrisponde alla copia su Flickr %q", live.Event.File.Name.Title, top.Title)}
+	}
+	if err := r.replace(d.ReplaceTarget, live.Event.File.Path); err != nil {
+		return err
+	}
+	for _, id := range d.Trash {
+		if err := r.trash(id); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// replace: backup (file + meta.json) poi Replace col file locale, poi
+// ripristino di data di scatto e geo se Flickr li ha cambiati.
+func (r *run) replace(target, src string) error {
+	ctx, F := r.ctx, r.e.F
+	if target == "" || src == "" {
+		return &askErr{"replace senza foto o file locale"}
+	}
+	jpeg, err := os.ReadFile(src)
+	if err != nil {
+		return fmt.Errorf("lettura file locale: %w", err)
+	}
+	s, err := F.Snapshot(ctx, target)
+	if err != nil {
+		return fmt.Errorf("rilettura %s prima del replace: %w", target, err)
+	}
+	rb, err := r.backup(s)
+	if err != nil {
+		return fmt.Errorf("backup di %s fallito, nessun replace: %w", target, err)
+	}
+	if strings.Contains(strings.ToLower(s.Description), "flickrmp") {
+		r.a.MotionNote = true
+	}
+	if err := r.step("replace", target, rb, replaceAfter{src},
+		func() error { return F.Replace(ctx, target, jpeg) }); err != nil {
+		return err
+	}
+	ns, err := F.Snapshot(ctx, target)
+	if err != nil {
+		return fmt.Errorf("rilettura %s dopo il replace: %w", target, err)
+	}
+	return r.restoreDatesGeo(target, s.Taken, s.TakenGranularity, s.Geo, ns)
+}
+
+// restoreDatesGeo rimette taken/geo se ns (stato attuale) differisce.
+func (r *run) restoreDatesGeo(id string, taken time.Time, gran string, g *flickr.Geo, ns flickr.Snapshot) error {
+	ctx, F := r.ctx, r.e.F
+	if !taken.IsZero() && (!ns.Taken.Equal(taken) || ns.TakenGranularity != gran) {
+		if err := r.step("set_dates", id, datesVal{ns.Taken, ns.TakenGranularity}, datesVal{taken, gran},
+			func() error { return F.SetDates(ctx, id, taken, gran) }); err != nil {
+			return err
+		}
+	}
+	switch {
+	case g == nil && ns.Geo != nil:
+		return r.step("remove_geo", id, ns.Geo, nil, func() error { return F.RemoveGeo(ctx, id) })
+	case g != nil && !geoEq(g, ns.Geo):
+		v := *g
+		return r.step("set_geo", id, ns.Geo, g, func() error { return F.SetGeo(ctx, id, v) })
+	}
+	return nil
+}
+
+func (r *run) backup(s flickr.Snapshot) (replaceBefore, error) {
+	data, err := r.e.F.DownloadOriginal(r.ctx, s)
+	if err != nil {
+		return replaceBefore{}, err
+	}
+	if len(data) == 0 {
+		return replaceBefore{}, errors.New("originale vuoto")
+	}
+	meta, err := json.MarshalIndent(s, "", "  ")
+	if err != nil {
+		return replaceBefore{}, err
+	}
+	dir := r.e.S.BackupDir(r.a.ID)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return replaceBefore{}, err
+	}
+	rb := replaceBefore{
+		Backup: filepath.Join(dir, "original."+formatExt(s.OriginalFormat)),
+		Meta:   filepath.Join(dir, "meta.json"),
+		Taken:  s.Taken, Granularity: s.TakenGranularity, Geo: s.Geo,
+	}
+	if err := writeAtomic(rb.Backup, data); err != nil {
+		return replaceBefore{}, err
+	}
+	if err := writeAtomic(rb.Meta, meta); err != nil {
+		return replaceBefore{}, err
+	}
+	return rb, nil
+}
+
+func formatExt(f string) string {
+	f = strings.ToLower(f)
+	if f == "" || len(f) > 5 {
+		return "jpg"
+	}
+	for _, c := range f {
+		if (c < 'a' || c > 'z') && (c < '0' || c > '9') {
+			return "jpg"
+		}
+	}
+	return f
+}
+
+func writeAtomic(path string, data []byte) error {
+	f, err := os.CreateTemp(filepath.Dir(path), filepath.Base(path)+".tmp*")
+	if err != nil {
+		return err
+	}
+	tmp := f.Name()
+	defer os.Remove(tmp)
+	if err := f.Chmod(0o600); err != nil {
+		f.Close()
+		return err
+	}
+	if _, err := f.Write(data); err != nil {
+		f.Close()
+		return err
+	}
+	if err := f.Sync(); err != nil {
+		f.Close()
+		return err
+	}
+	if err := f.Close(); err != nil {
+		return err
+	}
+	return os.Rename(tmp, path)
+}
+
+// ---- Undo ----
+
+// Undo applica in ordine inverso l'inverso dei passi Done. Ogni passo
+// annullato viene segnato Done=false e registrato subito, cosi' un undo
+// interrotto ("undo_partial") si puo' rilanciare senza ripetere i passi gia'
+// annullati. Le correzioni di data/geo che seguono un replace sulla stessa
+// foto non si invertono: l'inverso del replace rimette data e geo di prima.
+func (e *Executor) Undo(ctx context.Context, actionID string) (store.Action, error) {
+	a, err := e.S.Action(actionID)
+	if err != nil {
+		return store.Action{}, err
+	}
+	if a.Status == "undone" {
+		return store.Action{}, fmt.Errorf("azione %s gia' annullata", actionID)
+	}
+	if a.CaseID == purgeCaseID {
+		return store.Action{}, fmt.Errorf("azione %s: una cancellazione definitiva non si puo' annullare", actionID)
+	}
+	var uerr error
+	for i := len(a.Steps) - 1; i >= 0; i-- {
+		st := a.Steps[i]
+		if !st.Done {
+			continue
+		}
+		if !followsReplace(a.Steps, i) {
+			if err := e.inverse(ctx, st); err != nil {
+				uerr = fmt.Errorf("undo %s, passo %s su %s: %w", actionID, st.Op, st.PhotoID, err)
+				break
+			}
+		}
+		a.Steps[i].Done = false
+		a.Status = "undoing"
+		if err := e.S.AppendAction(a); err != nil {
+			uerr = fmt.Errorf("log azioni durante undo (passo annullato su Flickr): %w", err)
+			break
+		}
+	}
+	a.Status = "undone"
+	if uerr != nil {
+		a.Status = "undo_partial"
+	}
+	if err := e.S.AppendAction(a); err != nil {
+		uerr = errors.Join(uerr, fmt.Errorf("log azioni: %w", err))
+	}
+	if a.Status == "undone" {
+		c := store.CaseRec{ID: a.CaseID, Base: a.CaseID}
+		cs, err := e.S.Cases()
+		if err != nil {
+			return a, errors.Join(uerr, err)
+		}
+		for _, x := range cs {
+			if x.ID == a.CaseID {
+				c = x
+			}
+		}
+		c.ActionID = a.ID
+		uerr = e.putCase(c, "undone", uerr)
+		if e.R != nil {
+			e.R.Done(a, c)
+		}
+	}
+	return a, uerr
+}
+
+func followsReplace(steps []store.Step, i int) bool {
+	switch steps[i].Op {
+	case "set_dates", "set_geo", "remove_geo":
+	default:
+		return false
+	}
+	for j := 0; j < i; j++ {
+		if steps[j].Op == "replace" && steps[j].Done && steps[j].PhotoID == steps[i].PhotoID {
+			return true
+		}
+	}
+	return false
+}
+
+func ownerTagIDs(s flickr.Snapshot, match func(raw string) bool) []string {
+	var ids []string
+	for _, t := range s.Tags {
+		if t.Author != "" && t.Author == s.Owner && match(t.Raw) {
+			ids = append(ids, t.ID)
+		}
+	}
+	return ids
+}
+
+func (e *Executor) inverse(ctx context.Context, st store.Step) error {
+	F, id := e.F, st.PhotoID
+	switch st.Op {
+	case "set_meta":
+		var m metaVal
+		if err := json.Unmarshal(st.Before, &m); err != nil {
+			return err
+		}
+		return F.SetMeta(ctx, id, m.Title, m.Description)
+	case "add_tags":
+		var raws []string
+		if err := json.Unmarshal(st.After, &raws); err != nil {
+			return err
+		}
+		s, err := F.Snapshot(ctx, id)
+		if err != nil {
+			return err
+		}
+		for _, tid := range ownerTagIDs(s, func(raw string) bool {
+			for _, r := range raws {
+				if strings.EqualFold(r, raw) {
+					return true
+				}
+			}
+			return false
+		}) {
+			if err := F.RemoveTag(ctx, tid); err != nil {
+				return err
+			}
+		}
+		return nil
+	case "set_geo", "remove_geo":
+		var g *flickr.Geo
+		if err := json.Unmarshal(st.Before, &g); err != nil {
+			return err
+		}
+		if g == nil {
+			return F.RemoveGeo(ctx, id)
+		}
+		return F.SetGeo(ctx, id, *g)
+	case "add_person":
+		var nsid string
+		if err := json.Unmarshal(st.After, &nsid); err != nil {
+			return err
+		}
+		return F.RemovePerson(ctx, id, nsid)
+	case "set_perms":
+		var p flickr.Privacy
+		if err := json.Unmarshal(st.Before, &p); err != nil {
+			return err
+		}
+		return F.SetPerms(ctx, id, p)
+	case "set_dates":
+		var d datesVal
+		if err := json.Unmarshal(st.Before, &d); err != nil {
+			return err
+		}
+		return F.SetDates(ctx, id, d.Taken, d.Granularity)
+	case "trash":
+		var p flickr.Privacy
+		var tag string
+		if err := json.Unmarshal(st.Before, &p); err != nil {
+			return err
+		}
+		if err := json.Unmarshal(st.After, &tag); err != nil {
+			return err
+		}
+		s, err := F.Snapshot(ctx, id)
+		if err != nil {
+			return err
+		}
+		for _, tid := range ownerTagIDs(s, func(raw string) bool { return strings.EqualFold(raw, tag) }) {
+			if err := F.RemoveTag(ctx, tid); err != nil {
+				return err
+			}
+		}
+		if s.Privacy != p {
+			return F.SetPerms(ctx, id, p)
+		}
+		return nil
+	case "replace":
+		var rb replaceBefore
+		if err := json.Unmarshal(st.Before, &rb); err != nil {
+			return err
+		}
+		data, err := os.ReadFile(rb.Backup)
+		if err != nil {
+			return fmt.Errorf("backup: %w", err)
+		}
+		if err := F.Replace(ctx, id, data); err != nil {
+			return err
+		}
+		ns, err := F.Snapshot(ctx, id)
+		if err != nil {
+			return err
+		}
+		if !rb.Taken.IsZero() && (!ns.Taken.Equal(rb.Taken) || ns.TakenGranularity != rb.Granularity) {
+			if err := F.SetDates(ctx, id, rb.Taken, rb.Granularity); err != nil {
+				return err
+			}
+		}
+		switch {
+		case rb.Geo == nil && ns.Geo != nil:
+			return F.RemoveGeo(ctx, id)
+		case rb.Geo != nil && !geoEq(rb.Geo, ns.Geo):
+			return F.SetGeo(ctx, id, *rb.Geo)
+		}
+		return nil
+	}
+	return fmt.Errorf("operazione %q sconosciuta", st.Op)
+}
+
+// ---- Purge ----
+
+// PurgeSkip e' una foto cestinata esclusa dalla cancellazione.
+type PurgeSkip struct{ PhotoID, Reason string }
+
+// SkippedError accompagna il risultato di Purge quando alcune foto sono state
+// escluse (tag guard, statistiche, foto illeggibile): gli id ritornati
+// insieme restano validi.
+type SkippedError struct{ Skips []PurgeSkip }
+
+func (e *SkippedError) Error() string {
+	parts := make([]string, len(e.Skips))
+	for i, s := range e.Skips {
+		parts[i] = s.PhotoID + " (" + s.Reason + ")"
+	}
+	return fmt.Sprintf("purge: %d foto escluse: %s", len(e.Skips), strings.Join(parts, "; "))
+}
+
+// trashDate ritorna la data del tag cestino aggiunto dal proprietario.
+func trashDate(s flickr.Snapshot) (time.Time, bool) {
+	for _, t := range s.Tags {
+		if t.Author == "" || t.Author != s.Owner || !strings.HasPrefix(strings.ToLower(t.Raw), trashPrefix) {
+			continue
+		}
+		if d, err := time.Parse("2006-01-02", t.Raw[len(trashPrefix):]); err == nil {
+			return d, true
+		}
+	}
+	return time.Time{}, false
+}
+
+// eligible: "" se la foto si puo' cancellare, altrimenti il motivo da
+// segnalare; old=false se semplicemente non e' ancora scaduta (non segnalata).
+func eligible(s flickr.Snapshot, cutoff time.Time) (reason string, old bool) {
+	d, ok := trashDate(s)
+	if !ok {
+		return "", false // non piu' nel cestino (ripristinata a mano)
+	}
+	if !d.Before(cutoff) {
+		return "", false
+	}
+	if hasGuardTag(s) {
+		return "tag guard", true
+	}
+	if s.Stats.Any() {
+		return "statistiche non zero", true
+	}
+	return "", true
+}
+
+// Purge elenca (confirm=false) o cancella definitivamente (confirm=true) le
+// foto cestinate da flickr-sync da piu' di olderThan. Le candidate vengono
+// dal log azioni (passi "trash" Done di azioni non annullate), mai da una
+// ricerca su Flickr. Ogni cancellazione e' registrata come azione "purge".
+func (e *Executor) Purge(ctx context.Context, olderThan time.Duration, confirm bool) ([]string, error) {
+	if confirm {
+		perms, err := e.F.CheckPerms(ctx)
+		if err != nil {
+			return nil, err
+		}
+		if perms != "delete" {
+			return nil, errors.New(errNoDelete)
+		}
+	}
+	actions, err := e.S.Actions()
+	if err != nil {
+		return nil, err
+	}
+	deleted := map[string]bool{}
+	for _, a := range actions {
+		if a.CaseID != purgeCaseID {
+			continue
+		}
+		for _, st := range a.Steps {
+			if st.Op == "delete" && st.Done {
+				deleted[st.PhotoID] = true
+			}
+		}
+	}
+	seen := map[string]bool{}
+	var cands []string
+	for _, a := range actions {
+		if a.Status == "undone" || a.CaseID == purgeCaseID {
+			continue
+		}
+		for _, st := range a.Steps {
+			if st.Op == "trash" && st.Done && !seen[st.PhotoID] && !deleted[st.PhotoID] {
+				seen[st.PhotoID] = true
+				cands = append(cands, st.PhotoID)
+			}
+		}
+	}
+
+	cutoff := e.Now().Add(-olderThan)
+	var out []string
+	var skips []PurgeSkip
+	snaps := map[string]flickr.Snapshot{}
+	for _, id := range cands {
+		s, err := e.F.Snapshot(ctx, id)
+		if err != nil {
+			skips = append(skips, PurgeSkip{id, "lettura fallita: " + err.Error()})
+			continue
+		}
+		reason, old := eligible(s, cutoff)
+		switch {
+		case !old:
+		case reason != "":
+			skips = append(skips, PurgeSkip{id, reason})
+		default:
+			out = append(out, id)
+			snaps[id] = s
+		}
+	}
+	skipErr := func() error {
+		if len(skips) == 0 {
+			return nil
+		}
+		return &SkippedError{Skips: skips}
+	}
+	if !confirm {
+		return out, skipErr()
+	}
+
+	var done []string
+	for _, id := range out {
+		s, err := e.F.Snapshot(ctx, id) // statistiche rilette subito prima
+		if err != nil {
+			skips = append(skips, PurgeSkip{id, "lettura fallita: " + err.Error()})
+			continue
+		}
+		if reason, old := eligible(s, cutoff); reason != "" || !old {
+			if reason == "" {
+				reason = "non piu' nel cestino"
+			}
+			skips = append(skips, PurgeSkip{id, reason})
+			continue
+		}
+		if err := e.recordDelete(ctx, s); err != nil {
+			return done, errors.Join(err, skipErr())
+		}
+		done = append(done, id)
+	}
+	return done, skipErr()
+}
+
+// recordDelete cancella la foto registrando il passo prima e dopo.
+func (e *Executor) recordDelete(ctx context.Context, s flickr.Snapshot) error {
+	id, err := e.S.NextActionID()
+	if err != nil {
+		return err
+	}
+	r := &run{e: e, ctx: ctx, a: store.Action{ID: id, CaseID: purgeCaseID, Status: "running", At: e.Now()}}
+	err = r.step("delete", s.ID, s, nil, func() error { return e.F.Delete(ctx, s.ID) })
+	r.a.Status = "done"
+	if err != nil {
+		r.a.Status = "partial"
+	}
+	if r.appended {
+		if aerr := e.S.AppendAction(r.a); aerr != nil {
+			err = errors.Join(err, aerr)
+		}
+	}
+	return err
+}

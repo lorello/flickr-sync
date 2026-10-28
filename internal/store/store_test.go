@@ -181,3 +181,16 @@ func TestLock(t *testing.T) {
 	}
 	u2()
 }
+
+func TestStoreActionsListsLatestSorted(t *testing.T) {
+	s, _ := open(t)
+	for _, a := range []Action{{ID: "a0002", Status: "running"}, {ID: "a0001", Status: "done"}, {ID: "a0002", Status: "undone"}} {
+		if err := s.AppendAction(a); err != nil {
+			t.Fatal(err)
+		}
+	}
+	got, err := s.Actions()
+	if err != nil || len(got) != 2 || got[0].ID != "a0001" || got[1].ID != "a0002" || got[1].Status != "undone" {
+		t.Fatalf("%+v %v", got, err)
+	}
+}
