@@ -95,7 +95,7 @@ func snapshotHandlers(geo func(url.Values) any) map[string]func(url.Values) any 
 	return map[string]func(url.Values) any{
 		"flickr.photos.getInfo": func(q url.Values) any {
 			return ok(map[string]any{"photo": map[string]any{
-				"id": "9", "originalformat": "jpg", "views": "3",
+				"id": "9", "owner": map[string]any{"nsid": "me@N01"}, "originalformat": "jpg", "views": "3",
 				"title": map[string]any{"_content": "T"}, "description": map[string]any{"_content": "D"},
 				"visibility": map[string]any{"ispublic": 1, "isfriend": 0, "isfamily": "1"},
 				"dates":      map[string]any{"taken": "2026-09-13 16:23:29", "takengranularity": "0", "posted": "1700000000", "lastupdate": "1700000500"},
@@ -103,7 +103,7 @@ func snapshotHandlers(geo func(url.Values) any) map[string]func(url.Values) any 
 				"notes":      map[string]any{"note": []any{}},
 				"people":     map[string]any{"haspeople": 0},
 				"tags": map[string]any{"tag": []any{
-					map[string]any{"id": "1-9-1", "raw": "a b", "machine_tag": 0},
+					map[string]any{"id": "1-9-1", "author": "me@N01", "raw": "a b", "machine_tag": 0},
 					map[string]any{"id": "1-9-2", "raw": "guard:x=1", "machine_tag": "1"},
 				}},
 			}})
@@ -144,6 +144,9 @@ func TestSnapshotStats(t *testing.T) {
 	}
 	if len(s.Tags) != 2 || s.Tags[0].ID != "1-9-1" || s.Tags[0].Raw != "a b" || s.Tags[0].MachineTag || !s.Tags[1].MachineTag {
 		t.Errorf("tags %+v", s.Tags)
+	}
+	if s.Owner != "me@N01" || s.Tags[0].Author != "me@N01" || s.Tags[1].Author != "" {
+		t.Errorf("owner/author %q %+v", s.Owner, s.Tags)
 	}
 	if s.Geo == nil || s.Geo.Lat != "43.5" || s.Geo.Lon != "10.25" || s.Geo.Accuracy != 16 {
 		t.Errorf("geo %+v", s.Geo)

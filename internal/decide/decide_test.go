@@ -201,7 +201,8 @@ func TestDecideZeroMTimeWaits(t *testing.T) {
 
 func TestDecideIgnoresTrashed(t *testing.T) {
 	o := snap("o", flickr.Stats{})
-	o.Tags = []flickr.Tag{{Raw: "FlickrSync:trash=2026-10-01"}}
+	o.Owner = "me"
+	o.Tags = []flickr.Tag{{Raw: "FlickrSync:trash=2026-10-01", Author: "me"}}
 	d := Decide(Case{Event: copyEv(), Now: now, Originals: []flickr.Snapshot{o},
 		Copies: map[int][]flickr.Snapshot{2: {snap("c", flickr.Stats{})}}})
 	if d.Kind != Nothing || d.Row != 6 {
@@ -221,5 +222,26 @@ func TestDecideBoundaryAndRow3Lower(t *testing.T) {
 	d := Decide(c)
 	if d.Kind != ReplaceOriginalTrashCopy || !reflect.DeepEqual(d.Trash, []string{"c3", "c2"}) {
 		t.Fatalf("row3: %+v", d)
+	}
+}
+
+func TestDecideTrashTagTrust(t *testing.T) {
+	mk := func(o flickr.Snapshot) Decision {
+		return Decide(Case{Event: copyEv(), Now: now, Originals: []flickr.Snapshot{o},
+			Copies: map[int][]flickr.Snapshot{2: {snap("c", flickr.Stats{})}}})
+	}
+	o := snap("o", flickr.Stats{})
+	o.Owner = "me"
+	o.Tags = []flickr.Tag{{Raw: "flickrsync:trash=2026-10-01", Author: "other"}}
+	if d := mk(o); d.Kind != KeepCopyTrashOriginal {
+		t.Fatalf("foreign author: %+v", d)
+	}
+	o.Tags = []flickr.Tag{{Raw: "flickrsync:trashed", Author: "me"}}
+	if d := mk(o); d.Kind != KeepCopyTrashOriginal {
+		t.Fatalf("no '=': %+v", d)
+	}
+	o.Tags = []flickr.Tag{{Raw: "flickrsync:trash=2026-10-01", Author: "me"}, {Raw: "guard:hidden", Author: "me"}}
+	if d := mk(o); d.Kind != Ask || d.Row != 0 {
+		t.Fatalf("trashed+guard: %+v", d)
 	}
 }

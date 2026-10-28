@@ -28,8 +28,9 @@ const (
 // Case e' l'input: tutto cio' che serve e' qui dentro, compreso Now.
 type Case struct {
 	Event local.Event
-	// Le foto con un tag "flickrsync:trash..." sono gia' cestinate: Decide le
-	// ignora (come se non esistessero).
+	// Le foto con un tag "flickrsync:trash=..." aggiunto dal proprietario
+	// (Tag.Author == Snapshot.Owner) sono gia' cestinate: Decide le ignora.
+	// Se una foto cestinata ha anche un tag guard, il caso va in Ask.
 	Originals      []flickr.Snapshot         // titolo == Base
 	Copies         map[int][]flickr.Snapshot // per numero ~N
 	LocalCopyMTime time.Time
@@ -49,6 +50,9 @@ func ask(row int, reason string) Decision { return Decision{Kind: Ask, Row: row,
 
 // Decide applica la tabella decisionale della spec.
 func Decide(c Case) Decision {
+	if anyTrashedGuarded(c) {
+		return ask(0, "foto cestinata con tag guard: serve una decisione")
+	}
 	c = dropTrashed(c)
 	if len(c.Originals) > 1 {
 		return ask(0, "titolo ambiguo: piu' foto originali con lo stesso titolo")
@@ -143,7 +147,28 @@ func Decide(c Case) Decision {
 
 func isTrashed(s flickr.Snapshot) bool {
 	for _, t := range s.Tags {
-		if strings.HasPrefix(strings.ToLower(t.Raw), "flickrsync:trash") {
+		if strings.HasPrefix(strings.ToLower(t.Raw), "flickrsync:trash=") &&
+			t.Author != "" && t.Author == s.Owner {
+			return true
+		}
+	}
+	return false
+}
+
+func anyTrashedGuarded(c Case) bool {
+	check := func(ss []flickr.Snapshot) bool {
+		for _, s := range ss {
+			if isTrashed(s) && hasGuardTag(s) {
+				return true
+			}
+		}
+		return false
+	}
+	if check(c.Originals) {
+		return true
+	}
+	for _, ss := range c.Copies {
+		if check(ss) {
 			return true
 		}
 	}

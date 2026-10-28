@@ -30,6 +30,7 @@ func (s Stats) Any() bool {
 // Tag e' un tag con l'id che serve per rimuoverlo.
 type Tag struct {
 	ID, Raw    string
+	Author     string // nsid di chi ha aggiunto il tag
 	MachineTag bool
 }
 
@@ -48,6 +49,7 @@ type Photo struct {
 // Snapshot e' lo stato completo di una foto Flickr.
 type Snapshot struct {
 	ID, Title, Description string
+	Owner                  string // nsid del proprietario
 	Tags                   []Tag
 	Privacy                Privacy
 	Taken                  time.Time
@@ -118,6 +120,7 @@ func (c *Client) snapshot(ctx context.Context, id string) (Snapshot, error) {
 	dates := obj(info["dates"])
 	s := Snapshot{
 		ID:               id,
+		Owner:            asStr(obj(info["owner"])["nsid"]),
 		Title:            content(info["title"]),
 		Description:      content(info["description"]),
 		Privacy:          Privacy{asInt(vis["ispublic"]) == 1, asInt(vis["isfriend"]) == 1, asInt(vis["isfamily"]) == 1},
@@ -136,7 +139,7 @@ func (c *Client) snapshot(ctx context.Context, id string) (Snapshot, error) {
 		if raw == "" {
 			raw = asStr(t["_content"])
 		}
-		s.Tags = append(s.Tags, Tag{ID: asStr(t["id"]), Raw: raw, MachineTag: asInt(t["machine_tag"]) == 1})
+		s.Tags = append(s.Tags, Tag{ID: asStr(t["id"]), Raw: raw, Author: asStr(t["author"]), MachineTag: asInt(t["machine_tag"]) == 1})
 	}
 	notes, _ := obj(info["notes"])["note"].([]any)
 	s.Stats.Views = int(asInt(info["views"]))
