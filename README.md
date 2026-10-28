@@ -51,7 +51,7 @@ Credenziali da env: `FLICKRGO_API_KEY`, `FLICKRGO_API_SECRET`, `FLICKR_OAUTH_TOK
 ## Palestra (dry-run)
 
 1. `flickr-sync status`: modalità `dry-run`, token con permessi `write`.
-2. `flickr-sync --journal-dir /tmp/flickr-sync-journal scan --backlog --limit 20`, poi `plan` e `show <caso>` per controllare cosa farebbe. `--limit N` tratta al massimo N foto con eventi per run: le altre non vengono segnate come viste in `files.json` e si ripresentano allo scan successivo (l'output dice quante ne sono state rimandate).
+2. `flickr-sync --journal-dir /tmp/flickr-sync-journal scan --backlog --limit 20`, poi `plan` e `show <caso>` per controllare cosa farebbe. `--limit N` tratta al massimo N foto con eventi per run: le altre non vengono segnate come viste in `files.json` e si ripresentano allo scan successivo: i run seguenti vanno lanciati **senza** `--backlog` (`scan --limit N`), altrimenti si rivalutano sempre le stesse prime N foto.
 3. In `dry-run` non si scrive su Flickr. Passare a `mode manual` e usare `approve` su pochi casi (`approve --next 3`), verificando con `log`.
 4. Solo dopo, valutare `mode auto`: il timer esegue le sole azioni non-`ask`.
 
