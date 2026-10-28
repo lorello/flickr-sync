@@ -61,6 +61,13 @@ type Snapshot struct {
 	Uploaded, LastUpdate   time.Time
 	OriginalURL            string
 	OriginalFormat         string
+	// PermComment/PermAddMeta: permessi di commento e di aggiunta metadati
+	// (getInfo "permissions"), da ripassare invariati a ogni setPerms.
+	// -1 = sconosciuti (la risposta non li riporta).
+	PermComment, PermAddMeta int
+	// Partial: snapshot minimo costruito dai soli risultati di ricerca (id,
+	// titolo, data di caricamento): statistiche, privacy e tag non letti.
+	Partial bool `json:",omitempty"`
 }
 
 // FindByTitle cerca le foto dell'utente scattate entro 36h da taken e ritorna
@@ -175,6 +182,16 @@ func (c *Client) snapshot(ctx context.Context, id string) (Snapshot, error) {
 		Uploaded:         unixOrZero(dates["posted"]),
 		LastUpdate:       unixOrZero(dates["lastupdate"]),
 		OriginalFormat:   asStr(info["originalformat"]),
+		PermComment:      -1,
+		PermAddMeta:      -1,
+	}
+	if perms := obj(info["permissions"]); perms != nil {
+		if v, ok := perms["permcomment"]; ok && asStr(v) != "" {
+			s.PermComment = int(asInt(v))
+		}
+		if v, ok := perms["permaddmeta"]; ok && asStr(v) != "" {
+			s.PermAddMeta = int(asInt(v))
+		}
 	}
 	if t, err := time.Parse(mysqlTime, asStr(dates["taken"])); err == nil {
 		s.Taken = t

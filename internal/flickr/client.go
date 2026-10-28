@@ -20,6 +20,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -33,6 +34,11 @@ const (
 	maxAttempts    = 4 // 1 tentativo + 3 retry
 	retryBaseDelay = 2 * time.Second
 	perPage        = 500
+
+	// DefaultMinInterval e' la pausa minima fra due chiamate REST usata da
+	// NewFromEnv: la chiave API e' condivisa con flickr-motion-scanner, cosi'
+	// flickr-sync non supera ~3600 chiamate/ora (limite Flickr per chiave).
+	DefaultMinInterval = time.Second
 
 	flickrServiceUnavailable = 105
 	nonceAlphabet            = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789"
@@ -101,6 +107,11 @@ type Config struct {
 	Token         string
 	TokenSecret   string
 	HTTPClient    *http.Client // opzionale
+	// MinInterval e' la pausa minima fra l'inizio di due chiamate REST
+	// (api.flickr.com, retry compresi); non vale per l'host di upload/replace
+	// ne' per il download dei file. 0 = nessuna pausa (test); NewFromEnv usa
+	// DefaultMinInterval.
+	MinInterval time.Duration
 }
 
 // Client parla con Flickr firmando OAuth 1.0a.
@@ -109,6 +120,11 @@ type Client struct {
 	key, secret, token, tokenSecret string
 	http                            *http.Client
 	sleep                           func(time.Duration)
+	now                             func() time.Time
+
+	minInterval time.Duration
+	paceMu      sync.Mutex
+	lastCall    time.Time
 }
 
 // New costruisce un Client da una Config esplicita.
@@ -128,7 +144,7 @@ func New(cfg Config) *Client {
 	return &Client{
 		baseURL: base, uploadURL: up, key: cfg.APIKey, secret: cfg.APISecret,
 		token: cfg.Token, tokenSecret: cfg.TokenSecret,
-		http: hc, sleep: time.Sleep,
+		http: hc, sleep: time.Sleep, now: time.Now, minInterval: cfg.MinInterval,
 	}
 }
 
@@ -149,6 +165,7 @@ func NewFromEnv() (*Client, error) {
 	return New(Config{
 		APIKey: vars["FLICKRGO_API_KEY"], APISecret: vars["FLICKRGO_API_SECRET"],
 		Token: vars["FLICKR_OAUTH_TOKEN"], TokenSecret: vars["FLICKR_OAUTH_TOKEN_SECRET"],
+		MinInterval: DefaultMinInterval,
 	}), nil
 }
 
@@ -209,6 +226,7 @@ func (c *Client) call(ctx context.Context, method string, params map[string]stri
 	var res map[string]any
 	var err error
 	for attempt := 1; attempt <= maxAttempts; attempt++ {
+		c.pace()
 		res, err = c.callOnce(ctx, method, params, write)
 		if err == nil || !isTransient(err) {
 			return res, err
@@ -221,6 +239,22 @@ func (c *Client) call(ctx context.Context, method string, params map[string]stri
 		}
 	}
 	return nil, err
+}
+
+// pace attende quanto serve perche' fra l'inizio di due chiamate REST
+// passino almeno minInterval.
+func (c *Client) pace() {
+	if c.minInterval <= 0 {
+		return
+	}
+	c.paceMu.Lock()
+	defer c.paceMu.Unlock()
+	if !c.lastCall.IsZero() {
+		if wait := c.minInterval - c.now().Sub(c.lastCall); wait > 0 {
+			c.sleep(wait)
+		}
+	}
+	c.lastCall = c.now()
 }
 
 func (c *Client) callOnce(ctx context.Context, method string, params map[string]string, write bool) (map[string]any, error) {

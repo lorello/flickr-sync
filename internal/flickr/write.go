@@ -112,14 +112,27 @@ func (c *Client) write(ctx context.Context, method string, params map[string]str
 	return c.permanent(ctx, err)
 }
 
-// SetPerms imposta la visibilita' e FORZA perm_comment=3 e perm_addmeta=2
-// (non rilegge i valori correnti). v1: perm_comment=3 (tutti) e
-// perm_addmeta=2 (contatti) sono obbligatori per l'API e sono
-// passati fissi, senza rileggere i valori correnti.
-func (c *Client) SetPerms(ctx context.Context, id string, p Privacy) error {
+// Valori di ripiego per perm_comment/perm_addmeta quando quelli della foto
+// non sono noti (Snapshot li riporta a -1): l'API li vuole comunque.
+// 3 = tutti possono commentare, 2 = i contatti possono aggiungere metadati.
+const (
+	FallbackPermComment = 3
+	FallbackPermAddMeta = 2
+)
+
+// SetPerms imposta la visibilita' p. permComment/permAddMeta sono obbligatori
+// per l'API: il chiamante passa i valori correnti della foto (Snapshot) cosi'
+// non cambiano; se sconosciuti (< 0) si usano FallbackPermComment/AddMeta.
+func (c *Client) SetPerms(ctx context.Context, id string, p Privacy, permComment, permAddMeta int) error {
+	if permComment < 0 {
+		permComment = FallbackPermComment
+	}
+	if permAddMeta < 0 {
+		permAddMeta = FallbackPermAddMeta
+	}
 	return c.write(ctx, "flickr.photos.setPerms", map[string]string{
 		"photo_id": id, "is_public": b01(p.Public), "is_friend": b01(p.Friend), "is_family": b01(p.Family),
-		"perm_comment": "3", "perm_addmeta": "2",
+		"perm_comment": strconv.Itoa(permComment), "perm_addmeta": strconv.Itoa(permAddMeta),
 	})
 }
 

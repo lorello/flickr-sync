@@ -301,3 +301,24 @@ func TestFindByBaseAuthError(t *testing.T) {
 		t.Fatalf("err %v", err)
 	}
 }
+
+func TestSnapshotPermissions(t *testing.T) {
+	h := snapshotHandlers(func(url.Values) any { return map[string]any{"stat": "fail", "code": 2, "message": "x"} })
+	info := h["flickr.photos.getInfo"]
+	h["flickr.photos.getInfo"] = func(q url.Values) any {
+		r := info(q).(map[string]any)
+		r["photo"].(map[string]any)["permissions"] = map[string]any{"permcomment": "1", "permaddmeta": 0}
+		return r
+	}
+	c, _ := newFake(t, h)
+	s, err := c.Snapshot(context.Background(), "9")
+	if err != nil || s.PermComment != 1 || s.PermAddMeta != 0 {
+		t.Fatalf("%d %d %v", s.PermComment, s.PermAddMeta, err)
+	}
+	// senza "permissions" nella risposta: -1 (sconosciuto)
+	c, _ = newFake(t, snapshotHandlers(func(url.Values) any { return map[string]any{"stat": "fail", "code": 2, "message": "x"} }))
+	s, err = c.Snapshot(context.Background(), "9")
+	if err != nil || s.PermComment != -1 || s.PermAddMeta != -1 {
+		t.Fatalf("assenti: %d %d %v", s.PermComment, s.PermAddMeta, err)
+	}
+}

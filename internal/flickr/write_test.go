@@ -109,7 +109,7 @@ func TestWriteParams(t *testing.T) {
 	ctx := context.Background()
 	taken := time.Date(2026, 9, 13, 16, 23, 29, 0, time.UTC)
 	steps := []error{
-		c.SetPerms(ctx, "1", Privacy{Public: true, Family: true}),
+		c.SetPerms(ctx, "1", Privacy{Public: true, Family: true}, 1, 0),
 		c.SetMeta(ctx, "1", "T", "D"),
 		c.AddTags(ctx, "1", []string{"a b", "c"}),
 		c.RemoveTag(ctx, "99-1-x"),
@@ -117,6 +117,7 @@ func TestWriteParams(t *testing.T) {
 		c.SetGeo(ctx, "1", Geo{Lat: "45.1", Lon: "9.2", Accuracy: 16}),
 		c.AddPerson(ctx, "1", "n@N1"),
 		c.Delete(ctx, "1"),
+		c.SetPerms(ctx, "1", Privacy{}, -1, -1),
 	}
 	for i, e := range steps {
 		if e != nil {
@@ -133,7 +134,7 @@ func TestWriteParams(t *testing.T) {
 			}
 		}
 	}
-	chk(0, "flickr.photos.setPerms", "is_public", "1", "is_friend", "0", "is_family", "1", "perm_comment", "3", "perm_addmeta", "2")
+	chk(0, "flickr.photos.setPerms", "is_public", "1", "is_friend", "0", "is_family", "1", "perm_comment", "1", "perm_addmeta", "0")
 	chk(1, "flickr.photos.setMeta", "title", "T", "description", "D")
 	chk(2, "flickr.photos.addTags", "tags", `"a b" "c"`)
 	chk(3, "flickr.photos.removeTag", "tag_id", "99-1-x")
@@ -141,6 +142,8 @@ func TestWriteParams(t *testing.T) {
 	chk(5, "flickr.photos.geo.setLocation", "lat", "45.1", "lon", "9.2", "accuracy", "16")
 	chk(6, "flickr.photos.people.add", "user_id", "n@N1")
 	chk(7, "flickr.photos.delete", "photo_id", "1")
+	// valori sconosciuti (-1): ripiego documentato 3/2
+	chk(8, "flickr.photos.setPerms", "is_public", "0", "perm_comment", "3", "perm_addmeta", "2")
 }
 
 func TestReplaceHTTPStatusError(t *testing.T) {
