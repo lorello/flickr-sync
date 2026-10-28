@@ -6,13 +6,17 @@ import (
 	"bytes"
 	"fmt"
 	"image"
+	"image/color"
 	_ "image/jpeg"
+	"math"
 	"math/bits"
 )
 
 const (
 	dimTolerance = 2
 	maxHamming   = 4
+	colorGrid    = 16
+	maxColorDiff = 3.0 // per-channel mean and std tolerance, 8-bit scale
 )
 
 // Same reports whether a and b are visibly the same picture.
@@ -38,6 +42,16 @@ func Same(a, b []byte) (bool, error) {
 	swapped := near(wa, hb) && near(ha, wb)
 	if !direct && !swapped {
 		return false, nil
+	}
+
+	// Filters (brightness, contrast, tint, saturation) leave dHash untouched,
+	// so also compare per-channel mean/std. Rotation-invariant: computed once.
+	ma, sa := colorStats(ia)
+	mb, sb := colorStats(ib)
+	for c := 0; c < 3; c++ {
+		if math.Abs(ma[c]-mb[c]) > maxColorDiff || math.Abs(sa[c]-sb[c]) > maxColorDiff {
+			return false, nil
+		}
 	}
 
 	hashA := hashGrid(grid(ia, 9, 8))
@@ -156,4 +170,83 @@ func hashGrid(g [][]float64) uint64 {
 		}
 	}
 	return h
+}
+
+// colorStats returns per-channel (R,G,B) mean and standard deviation of the
+// cell averages of a colorGrid x colorGrid box-averaged downscale, 0-255.
+func colorStats(img image.Image) (mean, std [3]float64) {
+	r := img.Bounds()
+	w, h := r.Dx(), r.Dy()
+	var sum, sq [3]float64
+	n := 0
+	for gy := 0; gy < colorGrid; gy++ {
+		y0, y1 := gy*h/colorGrid, (gy+1)*h/colorGrid
+		if y1 <= y0 {
+			y1 = y0 + 1
+		}
+		for gx := 0; gx < colorGrid; gx++ {
+			x0, x1 := gx*w/colorGrid, (gx+1)*w/colorGrid
+			if x1 <= x0 {
+				x1 = x0 + 1
+			}
+			v := avgRGB(img, r.Min.X+x0, r.Min.Y+y0, r.Min.X+x1, r.Min.Y+y1)
+			for c := 0; c < 3; c++ {
+				sum[c] += v[c]
+				sq[c] += v[c] * v[c]
+			}
+			n++
+		}
+	}
+	for c := 0; c < 3; c++ {
+		mean[c] = sum[c] / float64(n)
+		std[c] = math.Sqrt(math.Max(0, sq[c]/float64(n)-mean[c]*mean[c]))
+	}
+	return
+}
+
+func avgRGB(img image.Image, x0, y0, x1, y1 int) [3]float64 {
+	var s [3]float64
+	n := float64((x1 - x0) * (y1 - y0))
+	switch m := img.(type) {
+	case *image.YCbCr:
+		// average Y/Cb/Cr per cell, convert once (conversion is linear up to clamping)
+		var sy, scb, scr float64
+		for y := y0; y < y1; y++ {
+			yo := m.YOffset(x0, y)
+			for x := 0; x < x1-x0; x++ {
+				sy += float64(m.Y[yo+x])
+				co := m.COffset(x0+x, y)
+				scb += float64(m.Cb[co])
+				scr += float64(m.Cr[co])
+			}
+		}
+		R, G, B := color.YCbCrToRGB(uint8(sy/n+0.5), uint8(scb/n+0.5), uint8(scr/n+0.5))
+		return [3]float64{float64(R), float64(G), float64(B)}
+	case *image.Gray:
+		for y := y0; y < y1; y++ {
+			for _, v := range m.Pix[m.PixOffset(x0, y) : m.PixOffset(x0, y)+(x1-x0)] {
+				s[0] += float64(v)
+			}
+		}
+		return [3]float64{s[0] / n, s[0] / n, s[0] / n}
+	case *image.RGBA:
+		for y := y0; y < y1; y++ {
+			p := m.Pix[m.PixOffset(x0, y):]
+			for x := 0; x < x1-x0; x++ {
+				s[0] += float64(p[4*x])
+				s[1] += float64(p[4*x+1])
+				s[2] += float64(p[4*x+2])
+			}
+		}
+	default:
+		for y := y0; y < y1; y++ {
+			for x := x0; x < x1; x++ {
+				r, g, b, _ := img.At(x, y).RGBA()
+				s[0] += float64(r >> 8)
+				s[1] += float64(g >> 8)
+				s[2] += float64(b >> 8)
+			}
+		}
+	}
+	return [3]float64{s[0] / n, s[1] / n, s[2] / n}
 }

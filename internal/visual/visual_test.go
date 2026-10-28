@@ -162,3 +162,42 @@ func TestVisualSameCorruptJPEG(t *testing.T) {
 		t.Fatal("want error for empty")
 	}
 }
+
+// adjust returns a copy of img with f applied to each RGB channel triple.
+func adjust(img *image.RGBA, f func(r, g, b float64) (float64, float64, float64)) *image.RGBA {
+	out := image.NewRGBA(img.Bounds())
+	cl := func(v float64) uint8 {
+		if v < 0 {
+			return 0
+		}
+		if v > 255 {
+			return 255
+		}
+		return uint8(v + 0.5)
+	}
+	for y := 0; y < img.Bounds().Dy(); y++ {
+		for x := 0; x < img.Bounds().Dx(); x++ {
+			c := img.RGBAAt(x, y)
+			r, g, b := f(float64(c.R), float64(c.G), float64(c.B))
+			out.SetRGBA(x, y, color.RGBA{cl(r), cl(g), cl(b), 255})
+		}
+	}
+	return out
+}
+
+func TestVisualFilterOnlyDiffers(t *testing.T) {
+	base := synth(320, 240)
+	cases := map[string]func(r, g, b float64) (float64, float64, float64){
+		"brightness+15": func(r, g, b float64) (float64, float64, float64) { return r + 15, g + 15, b + 15 },
+		"contrast x1.2": func(r, g, b float64) (float64, float64, float64) {
+			return (r-128)*1.2 + 128, (g-128)*1.2 + 128, (b-128)*1.2 + 128
+		},
+		"warm tint": func(r, g, b float64) (float64, float64, float64) { return r + 10, g, b - 10 },
+	}
+	for name, f := range cases {
+		ok, err := Same(enc(t, base, 95), enc(t, adjust(base, f), 95))
+		if err != nil || ok {
+			t.Errorf("%s: want differ, got %v %v", name, ok, err)
+		}
+	}
+}
