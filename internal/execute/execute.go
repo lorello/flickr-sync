@@ -435,6 +435,9 @@ func (r *run) replace(target, src string) error {
 	if err != nil {
 		return fmt.Errorf("lettura file locale: %w", err)
 	}
+	if len(jpeg) == 0 {
+		return fmt.Errorf("file locale %s vuoto: nessun replace", src)
+	}
 	s, err := F.Snapshot(ctx, target)
 	if err != nil {
 		return fmt.Errorf("rilettura %s prima del replace: %w", target, err)
@@ -443,12 +446,12 @@ func (r *run) replace(target, src string) error {
 	if err != nil {
 		return fmt.Errorf("backup di %s fallito, nessun replace: %w", target, err)
 	}
-	if strings.Contains(strings.ToLower(s.Description), "flickrmp") {
-		r.a.MotionNote = true
-	}
 	if err := r.step("replace", target, rb, replaceAfter{src},
 		func() error { return F.Replace(ctx, target, jpeg) }); err != nil {
 		return err
+	}
+	if strings.Contains(strings.ToLower(s.Description), "flickrmp") {
+		r.a.MotionNote = true
 	}
 	ns, err := F.Snapshot(ctx, target)
 	if err != nil {
@@ -541,16 +544,26 @@ func writeAtomic(path string, data []byte) error {
 	if err := f.Close(); err != nil {
 		return err
 	}
-	return os.Rename(tmp, path)
+	if err := os.Rename(tmp, path); err != nil {
+		return err
+	}
+	d, err := os.Open(filepath.Dir(path))
+	if err != nil {
+		return err
+	}
+	defer d.Close()
+	return d.Sync()
 }
 
 // ---- Undo ----
 
-// Undo applica in ordine inverso l'inverso dei passi Done. Ogni passo
+// Undo applica in ordine inverso l'inverso dei passi Done e, per
+// un'azione interrotta, anche dell'ultimo passo non Done (la chiamata fallita
+// puo' essere arrivata a Flickr: gli inversi sono idempotenti). Ogni passo
 // annullato viene segnato Done=false e registrato subito, cosi' un undo
-// interrotto ("undo_partial") si puo' rilanciare senza ripetere i passi gia'
-// annullati. Le correzioni di data/geo che seguono un replace sulla stessa
-// foto non si invertono: l'inverso del replace rimette data e geo di prima.
+// interrotto ("undo_partial") si puo' rilanciare. Le correzioni di data/geo
+// che seguono un replace sulla stessa foto non si invertono: l'inverso del
+// replace rimette data e geo di prima.
 func (e *Executor) Undo(ctx context.Context, actionID string) (store.Action, error) {
 	a, err := e.S.Action(actionID)
 	if err != nil {
@@ -562,10 +575,17 @@ func (e *Executor) Undo(ctx context.Context, actionID string) (store.Action, err
 	if a.CaseID == purgeCaseID {
 		return store.Action{}, fmt.Errorf("azione %s: una cancellazione definitiva non si puo' annullare", actionID)
 	}
+	uncertain := -1
+	if n := len(a.Steps); n > 0 && !a.Steps[n-1].Done {
+		switch a.Status {
+		case "partial", "running", "undoing", "undo_partial":
+			uncertain = n - 1
+		}
+	}
 	var uerr error
 	for i := len(a.Steps) - 1; i >= 0; i-- {
 		st := a.Steps[i]
-		if !st.Done {
+		if !st.Done && i != uncertain {
 			continue
 		}
 		if !followsReplace(a.Steps, i) {
@@ -573,6 +593,9 @@ func (e *Executor) Undo(ctx context.Context, actionID string) (store.Action, err
 				uerr = fmt.Errorf("undo %s, passo %s su %s: %w", actionID, st.Op, st.PhotoID, err)
 				break
 			}
+		}
+		if !st.Done {
+			continue // gia' Done=false: nulla da registrare
 		}
 		a.Steps[i].Done = false
 		a.Status = "undoing"
@@ -588,22 +611,24 @@ func (e *Executor) Undo(ctx context.Context, actionID string) (store.Action, err
 	if err := e.S.AppendAction(a); err != nil {
 		uerr = errors.Join(uerr, fmt.Errorf("log azioni: %w", err))
 	}
-	if a.Status == "undone" {
-		c := store.CaseRec{ID: a.CaseID, Base: a.CaseID}
-		cs, err := e.S.Cases()
-		if err != nil {
-			return a, errors.Join(uerr, err)
+	cs, err := e.S.Cases()
+	if err != nil {
+		return a, errors.Join(uerr, err)
+	}
+	c, found := store.CaseRec{ID: a.CaseID, Base: a.CaseID}, false
+	for _, x := range cs {
+		if x.ID == a.CaseID {
+			c, found = x, true
 		}
-		for _, x := range cs {
-			if x.ID == a.CaseID {
-				c = x
-			}
+	}
+	c.ActionID, c.Status, c.Updated = a.ID, a.Status, e.Now()
+	if found {
+		if perr := e.S.PutCase(c); perr != nil {
+			uerr = errors.Join(uerr, fmt.Errorf("salvataggio caso: %w", perr))
 		}
-		c.ActionID = a.ID
-		uerr = e.putCase(c, "undone", uerr)
-		if e.R != nil {
-			e.R.Done(a, c)
-		}
+	}
+	if e.R != nil {
+		e.R.Done(a, c)
 	}
 	return a, uerr
 }
@@ -630,6 +655,21 @@ func ownerTagIDs(s flickr.Snapshot, match func(raw string) bool) []string {
 		}
 	}
 	return ids
+}
+
+// errGuardHidden: l'undo renderebbe piu' visibile una foto nascosta da guard.
+var errGuardHidden = errors.New("foto nascosta da flickr-guard: privacy non ripristinata")
+
+// restorePerms rimette p se differisce, mai allargando la visibilita' di
+// una foto con guard:hidden/guard:review.
+func (e *Executor) restorePerms(ctx context.Context, s flickr.Snapshot, p flickr.Privacy) error {
+	if s.Privacy == p {
+		return nil
+	}
+	if isHidden(s) && widens(p, s.Privacy) {
+		return errGuardHidden
+	}
+	return e.F.SetPerms(ctx, s.ID, p)
 }
 
 func (e *Executor) inverse(ctx context.Context, st store.Step) error {
@@ -668,22 +708,42 @@ func (e *Executor) inverse(ctx context.Context, st store.Step) error {
 		if err := json.Unmarshal(st.Before, &g); err != nil {
 			return err
 		}
-		if g == nil {
-			return F.RemoveGeo(ctx, id)
+		s, err := F.Snapshot(ctx, id)
+		if err != nil {
+			return err
 		}
-		return F.SetGeo(ctx, id, *g)
+		switch {
+		case g == nil && s.Geo != nil:
+			return F.RemoveGeo(ctx, id)
+		case g != nil && !geoEq(g, s.Geo):
+			return F.SetGeo(ctx, id, *g)
+		}
+		return nil
 	case "add_person":
 		var nsid string
 		if err := json.Unmarshal(st.After, &nsid); err != nil {
 			return err
 		}
-		return F.RemovePerson(ctx, id, nsid)
+		s, err := F.Snapshot(ctx, id)
+		if err != nil {
+			return err
+		}
+		for _, p := range s.People {
+			if p == nsid {
+				return F.RemovePerson(ctx, id, nsid)
+			}
+		}
+		return nil
 	case "set_perms":
 		var p flickr.Privacy
 		if err := json.Unmarshal(st.Before, &p); err != nil {
 			return err
 		}
-		return F.SetPerms(ctx, id, p)
+		s, err := F.Snapshot(ctx, id)
+		if err != nil {
+			return err
+		}
+		return e.restorePerms(ctx, s, p)
 	case "set_dates":
 		var d datesVal
 		if err := json.Unmarshal(st.Before, &d); err != nil {
@@ -703,13 +763,16 @@ func (e *Executor) inverse(ctx context.Context, st store.Step) error {
 		if err != nil {
 			return err
 		}
+		if s.Privacy != p && isHidden(s) && widens(p, s.Privacy) {
+			return errGuardHidden // il tag cestino resta: lo stato rimane coerente
+		}
 		for _, tid := range ownerTagIDs(s, func(raw string) bool { return strings.EqualFold(raw, tag) }) {
 			if err := F.RemoveTag(ctx, tid); err != nil {
 				return err
 			}
 		}
-		if s.Privacy != p {
-			return F.SetPerms(ctx, id, p)
+		if err := e.restorePerms(ctx, s, p); err != nil {
+			return err
 		}
 		return nil
 	case "replace":
@@ -760,6 +823,17 @@ func (e *SkippedError) Error() string {
 		parts[i] = s.PhotoID + " (" + s.Reason + ")"
 	}
 	return fmt.Sprintf("purge: %d foto escluse: %s", len(e.Skips), strings.Join(parts, "; "))
+}
+
+// flickrPhotoNotFound: codice Flickr "Photo not found".
+const flickrPhotoNotFound = 1
+
+func readFailure(err error) string {
+	var ae *flickr.APIError
+	if errors.As(err, &ae) && ae.Code == flickrPhotoNotFound {
+		return "già cancellata"
+	}
+	return "lettura fallita: " + err.Error()
 }
 
 // trashDate ritorna la data del tag cestino aggiunto dal proprietario.
@@ -826,7 +900,7 @@ func (e *Executor) Purge(ctx context.Context, olderThan time.Duration, confirm b
 	seen := map[string]bool{}
 	var cands []string
 	for _, a := range actions {
-		if a.Status == "undone" || a.CaseID == purgeCaseID {
+		if (a.Status != "done" && a.Status != "partial") || a.CaseID == purgeCaseID {
 			continue
 		}
 		for _, st := range a.Steps {
@@ -844,7 +918,7 @@ func (e *Executor) Purge(ctx context.Context, olderThan time.Duration, confirm b
 	for _, id := range cands {
 		s, err := e.F.Snapshot(ctx, id)
 		if err != nil {
-			skips = append(skips, PurgeSkip{id, "lettura fallita: " + err.Error()})
+			skips = append(skips, PurgeSkip{id, readFailure(err)})
 			continue
 		}
 		reason, old := eligible(s, cutoff)
@@ -871,7 +945,7 @@ func (e *Executor) Purge(ctx context.Context, olderThan time.Duration, confirm b
 	for _, id := range out {
 		s, err := e.F.Snapshot(ctx, id) // statistiche rilette subito prima
 		if err != nil {
-			skips = append(skips, PurgeSkip{id, "lettura fallita: " + err.Error()})
+			skips = append(skips, PurgeSkip{id, readFailure(err)})
 			continue
 		}
 		if reason, old := eligible(s, cutoff); reason != "" || !old {

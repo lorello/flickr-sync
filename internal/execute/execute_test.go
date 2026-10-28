@@ -35,6 +35,9 @@ type fake struct {
 	snapN   map[string]int
 	// hook opzionali
 	fail       map[string]error // per metodo
+	failNth    map[string]int   // fallisce solo l'n-esima chiamata del metodo (con failNthErr)
+	nth        map[string]int
+	replaceErr error // Replace applicato su Flickr, poi errore (es. timeout)
 	onReplace  func(s *flickr.Snapshot)
 	onSnapshot func(id string, n int, s *flickr.Snapshot)
 	replaced   [][]byte
@@ -80,6 +83,13 @@ func (f *fake) add(s flickr.Snapshot) {
 
 func (f *fake) rec(m string, args ...any) error {
 	f.calls = append(f.calls, strings.TrimSpace(m+" "+fmt.Sprint(args...)))
+	if f.nth == nil {
+		f.nth = map[string]int{}
+	}
+	f.nth[m]++
+	if n, ok := f.failNth[m]; ok && n == f.nth[m] {
+		return fmt.Errorf("%s: fallita la chiamata %d", m, n)
+	}
 	return f.fail[m]
 }
 
@@ -140,7 +150,7 @@ func (f *fake) Replace(_ context.Context, id string, jpeg []byte) error {
 	if f.onReplace != nil {
 		f.onReplace(p)
 	}
-	return nil
+	return f.replaceErr
 }
 
 func (f *fake) SetPerms(_ context.Context, id string, pr flickr.Privacy) error {
@@ -726,5 +736,162 @@ func TestExecuteNoReplaceWhenOriginalEmpty(t *testing.T) {
 	}
 	if cs, _ := v.s.Cases(); len(cs) != 0 {
 		t.Fatalf("case touched without writes: %+v", cs)
+	}
+}
+
+// ---- fix round 1 ----
+
+func TestUndoRestoresBackupAfterFailedReplace(t *testing.T) {
+	v := setup(t)
+	v.f.add(flickr.Snapshot{ID: "o", Title: base, Privacy: public, Taken: t0, OriginalFormat: "jpg",
+		Description: "flickrmp link", Stats: flickr.Stats{Views: 5}})
+	v.f.files["o"] = []byte("OLD")
+	v.f.replaceErr = errors.New("timeout")
+	live := v.rewrittenCase("o")
+	a, err := v.e.Execute(context.Background(), caseFor(live), live)
+	if err == nil || a.Status != "partial" || a.Steps[len(a.Steps)-1].Op != "replace" || a.Steps[len(a.Steps)-1].Done {
+		t.Fatalf("err %v action %+v", err, a)
+	}
+	if a.MotionNote {
+		t.Fatal("MotionNote set although replace failed")
+	}
+	v.f.replaceErr = nil
+	u, err := v.e.Undo(context.Background(), a.ID)
+	if err != nil || u.Status != "undone" {
+		t.Fatalf("undo %+v %v", u, err)
+	}
+	if string(v.f.files["o"]) != "OLD" {
+		t.Fatalf("backup not restored: %q", v.f.files["o"])
+	}
+}
+
+func TestUndoRestoresPrivacyAfterFailedTrashRollback(t *testing.T) {
+	v := setup(t)
+	live, c := row3Fixture(v)
+	v.f.failNth = map[string]int{"SetPerms": 2} // 1: privata ok, 2: rollback fallisce
+	v.f.fail["AddTags"] = errors.New("boom")
+	a, err := v.e.Execute(context.Background(), c, live)
+	if err == nil || a.Status != "partial" {
+		t.Fatalf("err %v action %+v", err, a)
+	}
+	if v.f.photos["c"].Privacy != private {
+		t.Fatalf("fixture: copy should be left private, %+v", v.f.photos["c"])
+	}
+	v.f.failNth = nil
+	delete(v.f.fail, "AddTags")
+	if _, err := v.e.Undo(context.Background(), a.ID); err != nil {
+		t.Fatal(err)
+	}
+	if v.f.photos["c"].Privacy != public || string(v.f.files["o"]) != "OLD" {
+		t.Fatalf("copy %+v orig %q", v.f.photos["c"], v.f.files["o"])
+	}
+}
+
+func TestUndoTrashPartialFailureRemovesTag(t *testing.T) {
+	v := setup(t)
+	live, c := row3Fixture(v)
+	v.f.failNth = map[string]int{"SetPerms": 2}
+	v.f.fail["AddTags"] = errors.New("boom")
+	a, _ := v.e.Execute(context.Background(), c, live)
+	delete(v.f.fail, "AddTags")
+	v.f.failNth = nil
+	// il tag e' arrivato a Flickr nonostante l'errore: l'undo deve toglierlo
+	v.f.photos["c"].Tags = append(v.f.photos["c"].Tags, flickr.Tag{ID: "tx", Raw: "flickrsync:trash=2026-10-28", Author: me})
+	if _, err := v.e.Undo(context.Background(), a.ID); err != nil {
+		t.Fatal(err)
+	}
+	if len(v.f.photos["c"].Tags) != 0 || v.f.photos["c"].Privacy != public {
+		t.Fatalf("copy %+v", v.f.photos["c"])
+	}
+}
+
+func TestUndoRefusesToRepublishGuardedPhoto(t *testing.T) {
+	v := setup(t)
+	v.keepCopyFixture()
+	live := v.copyCase("o", "c")
+	a, err := v.e.Execute(context.Background(), caseFor(live), live)
+	if err != nil {
+		t.Fatal(err)
+	}
+	o := v.f.photos["o"]
+	o.Tags = append(o.Tags, flickr.Tag{ID: "gh", Raw: "guard:hidden", Author: me})
+	u, err := v.e.Undo(context.Background(), a.ID)
+	if err == nil || !strings.Contains(err.Error(), "foto nascosta da flickr-guard: privacy non ripristinata") {
+		t.Fatalf("err %v", err)
+	}
+	if o.Privacy != private || u.Status != "undo_partial" {
+		t.Fatalf("orig %+v undo %+v", o, u)
+	}
+	last := u.Steps[len(u.Steps)-1]
+	if last.Op != "trash" || !last.Done {
+		t.Fatalf("trash step should stay not-undone: %+v", last)
+	}
+	if v.caseRec(t).Status != "undo_partial" || len(v.r.got) != 2 || v.r.got[1].Status != "undo_partial" {
+		t.Fatalf("case %+v reporter %+v", v.caseRec(t), v.r.got)
+	}
+}
+
+func TestUndoMissingCaseDoesNotCreateOne(t *testing.T) {
+	v := setup(t)
+	v.f.add(flickr.Snapshot{ID: "c", Title: "nuovo", Description: "d"})
+	if err := v.s.AppendAction(store.Action{ID: "a0001", CaseID: "sparito", Status: "done", Steps: []store.Step{
+		{Op: "set_meta", PhotoID: "c", Before: json.RawMessage(`{"Title":"vecchio","Description":""}`), After: json.RawMessage(`{}`), Done: true}}}); err != nil {
+		t.Fatal(err)
+	}
+	u, err := v.e.Undo(context.Background(), "a0001")
+	if err != nil || u.Status != "undone" || v.f.photos["c"].Title != "vecchio" {
+		t.Fatalf("%+v %v", u, err)
+	}
+	if cs, _ := v.s.Cases(); len(cs) != 0 {
+		t.Fatalf("case fabricated: %+v", cs)
+	}
+}
+
+func TestExecuteRejectsEmptyLocalFile(t *testing.T) {
+	v := setup(t)
+	v.f.add(flickr.Snapshot{ID: "o", Title: base, Privacy: public, Stats: flickr.Stats{Views: 5}})
+	v.f.files["o"] = []byte("OLD")
+	if err := os.WriteFile(v.tp, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	live := v.rewrittenCase("o")
+	a, err := v.e.Execute(context.Background(), caseFor(live), live)
+	if err == nil || a.ID != "" || len(v.f.writes()) != 0 {
+		t.Fatalf("err %v action %+v writes %v", err, a, v.f.writes())
+	}
+}
+
+func TestPurgeOnlyDoneOrPartialActions(t *testing.T) {
+	v := setup(t)
+	old := "flickrsync:trash=2026-10-01"
+	for _, id := range []string{"q1", "q2", "q3"} {
+		v.f.add(flickr.Snapshot{ID: id, Tags: []flickr.Tag{{Raw: old}}})
+	}
+	tr := func(id string) []store.Step { return []store.Step{{Op: "trash", PhotoID: id, Done: true}} }
+	for _, a := range []store.Action{
+		{ID: "a0001", CaseID: "x", Status: "undo_partial", Steps: tr("q1")},
+		{ID: "a0002", CaseID: "y", Status: "partial", Steps: tr("q2")},
+		{ID: "a0003", CaseID: "z", Status: "undoing", Steps: tr("q3")},
+	} {
+		if err := v.s.AppendAction(a); err != nil {
+			t.Fatal(err)
+		}
+	}
+	ids, err := v.e.Purge(context.Background(), 7*24*time.Hour, false)
+	if err != nil || !reflect.DeepEqual(ids, []string{"q2"}) {
+		t.Fatalf("ids %v err %v", ids, err)
+	}
+}
+
+func TestPurgeReportsAlreadyDeleted(t *testing.T) {
+	v := setup(t)
+	if err := v.s.AppendAction(store.Action{ID: "a0001", CaseID: "x", Status: "done",
+		Steps: []store.Step{{Op: "trash", PhotoID: "gone", Done: true}}}); err != nil {
+		t.Fatal(err)
+	}
+	ids, err := v.e.Purge(context.Background(), 7*24*time.Hour, false)
+	var sk *SkippedError
+	if len(ids) != 0 || !errors.As(err, &sk) || len(sk.Skips) != 1 || sk.Skips[0].Reason != "già cancellata" {
+		t.Fatalf("ids %v err %v", ids, err)
 	}
 }
