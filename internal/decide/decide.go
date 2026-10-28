@@ -27,7 +27,9 @@ const (
 
 // Case e' l'input: tutto cio' che serve e' qui dentro, compreso Now.
 type Case struct {
-	Event          local.Event
+	Event local.Event
+	// Le foto con un tag "flickrsync:trash..." sono gia' cestinate: Decide le
+	// ignora (come se non esistessero).
 	Originals      []flickr.Snapshot         // titolo == Base
 	Copies         map[int][]flickr.Snapshot // per numero ~N
 	LocalCopyMTime time.Time
@@ -47,6 +49,7 @@ func ask(row int, reason string) Decision { return Decision{Kind: Ask, Row: row,
 
 // Decide applica la tabella decisionale della spec.
 func Decide(c Case) Decision {
+	c = dropTrashed(c)
 	if len(c.Originals) > 1 {
 		return ask(0, "titolo ambiguo: piu' foto originali con lo stesso titolo")
 	}
@@ -82,14 +85,22 @@ func Decide(c Case) Decision {
 	}
 	orig := c.Originals[0]
 
+	inGrace := c.LocalCopyMTime.IsZero() || c.Now.Sub(c.LocalCopyMTime) < GracePeriod
 	if len(nums) == 0 {
-		if c.Now.Sub(c.LocalCopyMTime) < GracePeriod {
+		if inGrace {
 			return Decision{Kind: Wait, Reason: "copia non ancora su Flickr: periodo di grazia di 24 ore"}
 		}
 		return Decision{Kind: ReplaceOriginal, Row: 5, ReplaceTarget: orig.ID,
 			Reason: "copia non caricata dopo 24 ore: sostituzione del file dell'originale"}
 	}
 
+	if c.Event.File.Name.Copy > nums[len(nums)-1] {
+		// La copia locale piu' recente non e' su Flickr: conta lei.
+		if inGrace {
+			return Decision{Kind: Wait, Reason: "copia locale piu' recente non ancora su Flickr: periodo di grazia di 24 ore"}
+		}
+		return ask(0, "la copia ~N locale non e' mai arrivata su Flickr")
+	}
 	top := c.Copies[nums[len(nums)-1]][0]
 	var lowerTrash []string
 	for _, n := range nums[:len(nums)-1] {
@@ -100,14 +111,24 @@ func Decide(c Case) Decision {
 		lowerTrash = append(lowerTrash, l.ID)
 	}
 
+	row := 3
+	if !orig.Stats.Any() {
+		row = 1
+		if top.Stats.Any() {
+			row = 2
+		}
+	} else if top.Stats.Any() {
+		row = 4
+	}
+	if row != 4 && hasGuardTag(top) && orig.Privacy != top.Privacy {
+		return ask(row, "la copia e' stata nascosta da flickr-guard e la privacy differisce dall'originale: serve una decisione")
+	}
+
 	switch {
 	case !orig.Stats.Any():
 		row, why := 1, "originale e copia senza statistiche: si tiene la copia"
 		if top.Stats.Any() {
 			row, why = 2, "originale senza statistiche, copia con statistiche: si tiene la copia"
-		}
-		if privacyRank(orig.Privacy) > privacyRank(top.Privacy) && hasGuardTag(top) {
-			return ask(row, "la copia e' stata nascosta da flickr-guard: non si rende pubblica come l'originale")
 		}
 		return Decision{Kind: KeepCopyTrashOriginal, Row: row, Reason: why,
 			Keep: []string{top.ID}, Trash: append([]string{orig.ID}, lowerTrash...), CopyMetaFrom: orig.ID}
@@ -120,16 +141,32 @@ func Decide(c Case) Decision {
 	}
 }
 
-func privacyRank(p flickr.Privacy) int {
-	switch {
-	case p.Public:
-		return 3
-	case p.Friend && p.Family:
-		return 2
-	case p.Friend || p.Family:
-		return 1
+func isTrashed(s flickr.Snapshot) bool {
+	for _, t := range s.Tags {
+		if strings.HasPrefix(strings.ToLower(t.Raw), "flickrsync:trash") {
+			return true
+		}
 	}
-	return 0
+	return false
+}
+
+func dropTrashed(c Case) Case {
+	var o []flickr.Snapshot
+	for _, s := range c.Originals {
+		if !isTrashed(s) {
+			o = append(o, s)
+		}
+	}
+	m := map[int][]flickr.Snapshot{}
+	for n, ss := range c.Copies {
+		for _, s := range ss {
+			if !isTrashed(s) {
+				m[n] = append(m[n], s)
+			}
+		}
+	}
+	c.Originals, c.Copies = o, m
+	return c
 }
 
 func hasGuardTag(s flickr.Snapshot) bool {

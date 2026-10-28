@@ -134,3 +134,92 @@ func TestDecideGuardHiddenCopy(t *testing.T) {
 		t.Fatalf("got %+v", d)
 	}
 }
+
+func guarded(id, tag string, p flickr.Privacy) flickr.Snapshot {
+	x := snap(id, flickr.Stats{})
+	x.Privacy = p
+	x.Tags = []flickr.Tag{{Raw: tag}}
+	return x
+}
+
+func TestDecideGuardAllRows(t *testing.T) {
+	pub := flickr.Privacy{Public: true}
+	fr, fa := flickr.Privacy{Friend: true}, flickr.Privacy{Family: true}
+	// row 3: orig with stats, public; guarded private copy
+	o := snap("o", flickr.Stats{Faves: 1})
+	o.Privacy = pub
+	d := Decide(Case{Event: copyEv(), Now: now, Originals: []flickr.Snapshot{o},
+		Copies: map[int][]flickr.Snapshot{2: {guarded("c", "guard:hidden", flickr.Privacy{})}}})
+	if d.Kind != Ask || d.Row != 3 {
+		t.Fatalf("row3: %+v", d)
+	}
+	// friend vs family, guard:review
+	o = snap("o", flickr.Stats{})
+	o.Privacy = fr
+	d = Decide(Case{Event: copyEv(), Now: now, Originals: []flickr.Snapshot{o},
+		Copies: map[int][]flickr.Snapshot{2: {guarded("c", "guard:review", fa)}}})
+	if d.Kind != Ask || d.Row != 1 {
+		t.Fatalf("friend/family: %+v", d)
+	}
+	// equal privacy, row 3: no Ask
+	o = snap("o", flickr.Stats{Faves: 1})
+	d = Decide(Case{Event: copyEv(), Now: now, Originals: []flickr.Snapshot{o},
+		Copies: map[int][]flickr.Snapshot{2: {guarded("c", "guard:hidden", flickr.Privacy{})}}})
+	if d.Kind != ReplaceOriginalTrashCopy {
+		t.Fatalf("equal: %+v", d)
+	}
+}
+
+func TestDecideLocalCopyNewerThanFlickr(t *testing.T) {
+	ev := local.Event{Kind: local.CopyAppeared}
+	ev.File.Name.Copy = 3
+	mk := func(mt time.Time) Case {
+		return Case{Event: ev, Now: now, LocalCopyMTime: mt,
+			Originals: []flickr.Snapshot{snap("o", flickr.Stats{})},
+			Copies:    map[int][]flickr.Snapshot{2: {snap("c2", flickr.Stats{})}}}
+	}
+	if d := Decide(mk(now.Add(-time.Hour))); d.Kind != Wait {
+		t.Fatalf("1h: %+v", d)
+	}
+	if d := Decide(mk(now.Add(-25 * time.Hour))); d.Kind != Ask || d.Row != 0 {
+		t.Fatalf("25h: %+v", d)
+	}
+	ev.File.Name.Copy = 2
+	c := Case{Event: ev, Now: now, LocalCopyMTime: now.Add(-25 * time.Hour),
+		Originals: []flickr.Snapshot{snap("o", flickr.Stats{})}}
+	if d := Decide(c); d.Kind != ReplaceOriginal || d.Row != 5 {
+		t.Fatalf("no copy: %+v", d)
+	}
+}
+
+func TestDecideZeroMTimeWaits(t *testing.T) {
+	c := Case{Event: copyEv(), Now: now, Originals: []flickr.Snapshot{snap("o", flickr.Stats{})}}
+	if d := Decide(c); d.Kind != Wait {
+		t.Fatalf("%+v", d)
+	}
+}
+
+func TestDecideIgnoresTrashed(t *testing.T) {
+	o := snap("o", flickr.Stats{})
+	o.Tags = []flickr.Tag{{Raw: "FlickrSync:trash=2026-10-01"}}
+	d := Decide(Case{Event: copyEv(), Now: now, Originals: []flickr.Snapshot{o},
+		Copies: map[int][]flickr.Snapshot{2: {snap("c", flickr.Stats{})}}})
+	if d.Kind != Nothing || d.Row != 6 {
+		t.Fatalf("%+v", d)
+	}
+}
+
+func TestDecideBoundaryAndRow3Lower(t *testing.T) {
+	c := Case{Event: copyEv(), Now: now, LocalCopyMTime: now.Add(-24 * time.Hour),
+		Originals: []flickr.Snapshot{snap("o", flickr.Stats{Views: 1})}}
+	if d := Decide(c); d.Kind != ReplaceOriginal {
+		t.Fatalf("24h: %+v", d)
+	}
+	c = Case{Event: copyEv(), Now: now,
+		Originals: []flickr.Snapshot{snap("o", flickr.Stats{Faves: 1})},
+		Copies:    map[int][]flickr.Snapshot{2: {snap("c2", flickr.Stats{})}, 3: {snap("c3", flickr.Stats{})}}}
+	d := Decide(c)
+	if d.Kind != ReplaceOriginalTrashCopy || !reflect.DeepEqual(d.Trash, []string{"c3", "c2"}) {
+		t.Fatalf("row3: %+v", d)
+	}
+}
