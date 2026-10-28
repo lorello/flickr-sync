@@ -25,6 +25,7 @@
 - Modalità: `dry-run` (default) | `manual` | `auto`. Il timer esegue azioni solo in `auto`, e solo le non-Ask.
 - Claude/LLM non vedono mai pixel: la skill legge solo l'output testuale della CLI.
 - Testi utente (notifiche, journal, CLI) in italiano.
+- Journal come lista attività dell'agente (richiesta utente): ogni cosa da fare per l'utente è un blocco Logseq `TODO`, il lavoro in corso `DOING`, le azioni eseguite `DONE`; ogni blocco porta il comando da lanciare e la proprietà `flickr-sync:: <case o purge>` per riconoscerlo. L'agente modifica **solo** il marcatore (`TODO`/`DOING`→`DONE`) dei propri blocchi identificati da quella proprietà, mai altre righe; un blocco segnato `DONE` a mano dall'utente non vale come approvazione.
 
 ## Review Focus
 
@@ -282,6 +283,13 @@ func TestPurgeSkipsGuardAndNeedsDelete(t *testing.T) // foto con guard:hidden es
   - `func (r *Report) Done(a store.Action, c store.CaseRec)` — riga in coda a `JournalDir/YYYY_MM_DD.md`: `- flickr-sync: <descrizione azione> [<titolo>](https://www.flickr.com/photos/lorello/<id>) (azione #<a.ID>, undo: \`flickr-sync undo <a.ID>\`)`; crea il file se manca; se il file non termina con `\n` lo aggiunge prima.
   - `func (r *Report) Batch(n int)` — a fine `scan`/`approve` con n>0 azioni eseguite: notifica "flickr-sync: N foto aggiornate su Flickr".
   - Se `a.MotionNote`, la riga di journal aggiunge "— era una Motion Photo con link del motion-scanner, controllare".
+  - `func (r *Report) Task(key, marker, text, cmd string) error` — se nel journal di oggi o in quelli degli ultimi 14 giorni esiste già un blocco con `flickr-sync:: <key>`, aggiorna solo il marcatore; altrimenti appende in coda al journal di oggi:
+    ```
+    - TODO flickr-sync: decidere su [PXL_…](link) — originale e copia hanno entrambe statistiche (riga 4)
+      flickr-sync:: PXL_20260913_162329255.MP
+      comando:: `flickr-sync show PXL_20260913_162329255.MP` oppure /flickr-decisioni
+    ```
+  - Usi: caso `ask` → `TODO` (key = case ID); caso `wait` o `partial` → `DOING` (partial con comando `flickr-sync undo <a>` / `retry`); caso eseguito/risolto/undone → `DONE` sul blocco esistente (se c'era) + riga `Done`; foto nel cestino da più di 30 giorni → un solo `TODO` (key `purge`) "cancellare definitivamente N foto dal cestino" con comando `flickr-sync purge --older-than 30d` (elenco) e `--yes` (esecuzione, lanciata dall'utente).
   - `func (r *Report) Pending(n int)` — notifica "flickr-sync: N decisioni in attesa — apri claude e usa /flickr-decisioni"; solo se `n` > numero dell'ultima notifica (memorizzato nello store).
 - Produces (CLI, output testuale stabile, una riga per caso, leggibile da Claude):
   - `scan [--backlog]` — Scan → Diff (o Backlog al primo avvio / con flag) → per ogni evento costruisce `decide.Case` (FindByTitle base e copie, Snapshot) → `PutCase`; in `auto` esegue i casi non-Ask/non-Wait; casi `Wait` rivalutati a ogni scan; `Rewritten` passa da `visual.Same` prima; casi `undone`/`done` non rivalutati; salva `files.json`; notifica `Pending`.
@@ -297,6 +305,9 @@ func TestPurgeSkipsGuardAndNeedsDelete(t *testing.T) // foto con guard:hidden es
 ```go
 func TestJournalAppendsLine(t *testing.T)   // file senza \n finale → riga aggiunta su nuova linea; contenuto preesistente intatto
 func TestPendingNotifiesOnlyOnIncrease(t *testing.T)
+func TestTaskAppendThenMarkDone(t *testing.T) // Task("X","TODO",…) appende blocco con flickr-sync:: X; Task("X","DONE",…) cambia solo "TODO"→"DONE" su quella riga, resto del file byte-identico
+func TestTaskFindsBlockInOlderJournal(t *testing.T) // blocco in journal di 3 giorni fa → aggiornato lì, niente duplicato oggi
+func TestTaskIgnoresUserLines(t *testing.T) // riga utente "- TODO flickr-sync" senza proprietà → non toccata
 func TestApproveRefusedInDryRun(t *testing.T) // exit code != 0, nessuna chiamata di scrittura
 func TestScanSkipsUndoneCase(t *testing.T)  // caso undone + file ancora presente → nessuna nuova azione anche in auto
 func TestScanWaitBecomesReplace(t *testing.T) // Wait a T, scan a T+25h senza copia su Flickr → caso pending ReplaceOriginal (row 5)
@@ -318,7 +329,7 @@ func TestScanWaitBecomesReplace(t *testing.T) // Wait a T, scan a T+25h senza co
 - `flickr-sync.service`: `Type=oneshot`, `ExecStart=%h/bin/flickr-sync scan`, `EnvironmentFile=/run/user/%U/env_secrets` (tmpfs scritto da `personal-secrets-load`; formato `export VAR=…`: verificare che systemd lo legga, altrimenti wrapper `bash -c 'source …; exec …'`), `OnFailure=flickr-sync-failed.service` (notify-send come motion-scanner).
 - `.timer`: `OnBootSec=15min`, `OnUnitActiveSec=1h`, `Persistent=true`.
 - `Makefile`: `test`, `build` (`go build -o ~/bin/flickr-sync ./cmd/flickr-sync`), `install-units` (copia + `systemctl --user daemon-reload`). **Non** abilitare il timer: lo abilita l'utente dopo la palestra.
-- Pagina Logseq: proprietà `tipo:: agente`, `descrizione::`, `stato:: palestra (dry-run)`, `macchine:: eboshi`, `repo:: ~/src/flickr/flickr-sync`, `regole-dure::` (mai cancellare dati con statistiche, cestino reversibile, nessun pixel a LLM).
+- Pagina Logseq: in testa una query delle attività aperte `{{query (and (property flickr-sync) (task TODO DOING))}}`; proprietà `tipo:: agente`, `descrizione::`, `stato:: palestra (dry-run)`, `macchine:: eboshi`, `repo:: ~/src/flickr/flickr-sync`, `regole-dure::` (mai cancellare dati con statistiche, cestino reversibile, nessun pixel a LLM).
 
 - [ ] **Step 1:** scrivere i file; `make test` → PASS; `make build` → `~/bin/flickr-sync status` stampa `modalità: dry-run` e perms `write`.
 - [ ] **Step 2:** `systemd-analyze --user verify deploy/flickr-sync.service deploy/flickr-sync.timer` → nessun errore.
