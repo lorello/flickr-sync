@@ -1,0 +1,142 @@
+// Package decide contiene la tabella decisionale pura: per una foto
+// modificata in locale decide cosa fare su Flickr. Nessuna rete, nessun orologio.
+package decide
+
+import (
+	"sort"
+	"strings"
+	"time"
+
+	"flickrsync/internal/flickr"
+	"flickrsync/internal/local"
+)
+
+// GracePeriod e' l'attesa per una copia ~N non ancora caricata da Flickr.
+const GracePeriod = 24 * time.Hour
+
+type Kind int
+
+const (
+	Nothing Kind = iota
+	Wait
+	ReplaceOriginal
+	KeepCopyTrashOriginal
+	ReplaceOriginalTrashCopy
+	Ask
+)
+
+// Case e' l'input: tutto cio' che serve e' qui dentro, compreso Now.
+type Case struct {
+	Event          local.Event
+	Originals      []flickr.Snapshot         // titolo == Base
+	Copies         map[int][]flickr.Snapshot // per numero ~N
+	LocalCopyMTime time.Time
+	Now            time.Time
+}
+
+type Decision struct {
+	Kind          Kind
+	Row           int // riga 1..7 della tabella spec, 0 se n/a
+	Reason        string
+	Keep, Trash   []string // photo id
+	ReplaceTarget string
+	CopyMetaFrom  string
+}
+
+func ask(row int, reason string) Decision { return Decision{Kind: Ask, Row: row, Reason: reason} }
+
+// Decide applica la tabella decisionale della spec.
+func Decide(c Case) Decision {
+	if len(c.Originals) > 1 {
+		return ask(0, "titolo ambiguo: piu' foto originali con lo stesso titolo")
+	}
+	for _, s := range c.Copies {
+		if len(s) > 1 {
+			return ask(0, "titolo ambiguo: piu' foto con lo stesso titolo di una copia")
+		}
+	}
+
+	if c.Event.Kind == local.Rewritten {
+		if len(c.Originals) == 0 {
+			return Decision{Kind: Nothing, Reason: "originale riscritto ma non presente su Flickr"}
+		}
+		o := c.Originals[0]
+		return Decision{Kind: ReplaceOriginal, Row: 7, ReplaceTarget: o.ID,
+			Reason: "originale riscritto sul posto: sostituzione del file"}
+	}
+
+	// CopyAppeared: la copia considerata e' il numero ~N piu' alto su Flickr.
+	var nums []int
+	for n, s := range c.Copies {
+		if len(s) > 0 {
+			nums = append(nums, n)
+		}
+	}
+	sort.Ints(nums)
+
+	if len(c.Originals) == 0 {
+		if len(nums) > 0 {
+			return Decision{Kind: Nothing, Row: 6, Reason: "originale non caricato, copia gia' presente"}
+		}
+		return Decision{Kind: Nothing, Reason: "ne' originale ne' copia su Flickr"}
+	}
+	orig := c.Originals[0]
+
+	if len(nums) == 0 {
+		if c.Now.Sub(c.LocalCopyMTime) < GracePeriod {
+			return Decision{Kind: Wait, Reason: "copia non ancora su Flickr: periodo di grazia di 24 ore"}
+		}
+		return Decision{Kind: ReplaceOriginal, Row: 5, ReplaceTarget: orig.ID,
+			Reason: "copia non caricata dopo 24 ore: sostituzione del file dell'originale"}
+	}
+
+	top := c.Copies[nums[len(nums)-1]][0]
+	var lowerTrash []string
+	for _, n := range nums[:len(nums)-1] {
+		l := c.Copies[n][0]
+		if l.Stats.Any() {
+			return ask(0, "copia inferiore con statistiche: serve una decisione")
+		}
+		lowerTrash = append(lowerTrash, l.ID)
+	}
+
+	switch {
+	case !orig.Stats.Any():
+		row, why := 1, "originale e copia senza statistiche: si tiene la copia"
+		if top.Stats.Any() {
+			row, why = 2, "originale senza statistiche, copia con statistiche: si tiene la copia"
+		}
+		if privacyRank(orig.Privacy) > privacyRank(top.Privacy) && hasGuardTag(top) {
+			return ask(row, "la copia e' stata nascosta da flickr-guard: non si rende pubblica come l'originale")
+		}
+		return Decision{Kind: KeepCopyTrashOriginal, Row: row, Reason: why,
+			Keep: []string{top.ID}, Trash: append([]string{orig.ID}, lowerTrash...), CopyMetaFrom: orig.ID}
+	case !top.Stats.Any():
+		return Decision{Kind: ReplaceOriginalTrashCopy, Row: 3, ReplaceTarget: orig.ID,
+			Reason: "originale con statistiche, copia senza: sostituzione del file dell'originale",
+			Keep:   []string{orig.ID}, Trash: append([]string{top.ID}, lowerTrash...)}
+	default:
+		return ask(4, "originale e copia hanno entrambi statistiche: serve una decisione")
+	}
+}
+
+func privacyRank(p flickr.Privacy) int {
+	switch {
+	case p.Public:
+		return 3
+	case p.Friend && p.Family:
+		return 2
+	case p.Friend || p.Family:
+		return 1
+	}
+	return 0
+}
+
+func hasGuardTag(s flickr.Snapshot) bool {
+	for _, t := range s.Tags {
+		if strings.EqualFold(t.Raw, "guard:hidden") || strings.EqualFold(t.Raw, "guard:review") {
+			return true
+		}
+	}
+	return false
+}
