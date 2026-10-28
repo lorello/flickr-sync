@@ -1,0 +1,8 @@
+[Unit]
+Description=Notify desktop that flickr-sync failed
+
+[Service]
+Type=oneshot
+Environment=DISPLAY=:1
+Environment=DBUS_SESSION_BUS_ADDRESS=unix:path=%t/bus
+ExecStart=/usr/bin/notify-send -u critical -i dialog-error "Flickr sync" "Run fallito. Vedi: journalctl --user -u flickr-sync -n 50"
