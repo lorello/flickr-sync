@@ -8,6 +8,8 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"sort"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -104,7 +106,8 @@ func (f *fake) get(id string) (*flickr.Snapshot, error) {
 func (f *fake) writes() []string {
 	var w []string
 	for _, c := range f.calls {
-		if !strings.HasPrefix(c, "Snapshot") && !strings.HasPrefix(c, "DownloadOriginal") && !strings.HasPrefix(c, "CheckPerms") {
+		if !strings.HasPrefix(c, "Snapshot") && !strings.HasPrefix(c, "DownloadOriginal") && !strings.HasPrefix(c, "CheckPerms") &&
+			!strings.HasPrefix(c, "FindByBase") {
 			w = append(w, c)
 		}
 	}
@@ -153,8 +156,8 @@ func (f *fake) Replace(_ context.Context, id string, jpeg []byte) error {
 	return f.replaceErr
 }
 
-func (f *fake) SetPerms(_ context.Context, id string, pr flickr.Privacy) error {
-	if err := f.rec("SetPerms", id, " ", pr); err != nil {
+func (f *fake) SetPerms(_ context.Context, id string, pr flickr.Privacy, permComment, permAddMeta int) error {
+	if err := f.rec("SetPerms", id, " ", pr, " ", fmt.Sprintf("%d/%d", permComment, permAddMeta)); err != nil {
 		return err
 	}
 	p, err := f.get(id)
@@ -162,7 +165,41 @@ func (f *fake) SetPerms(_ context.Context, id string, pr flickr.Privacy) error {
 		return err
 	}
 	p.Privacy = pr
+	if permComment < 0 {
+		permComment = flickr.FallbackPermComment
+	}
+	if permAddMeta < 0 {
+		permAddMeta = flickr.FallbackPermAddMeta
+	}
+	p.PermComment, p.PermAddMeta = permComment, permAddMeta
 	return nil
+}
+
+// FindByBase: come il client, raggruppa per titolo (finestra di scatto ignorata).
+func (f *fake) FindByBase(_ context.Context, b string, _ time.Time) ([]flickr.Photo, map[int][]flickr.Photo, error) {
+	if err := f.rec("FindByBase", b); err != nil {
+		return nil, nil, err
+	}
+	var ids []string
+	for id := range f.photos {
+		ids = append(ids, id)
+	}
+	sort.Strings(ids)
+	var origs []flickr.Photo
+	copies := map[int][]flickr.Photo{}
+	for _, id := range ids {
+		p := f.photos[id]
+		if p.Title == b {
+			origs = append(origs, flickr.Photo{ID: id, Title: p.Title})
+			continue
+		}
+		if rest, ok := strings.CutPrefix(p.Title, b+"~"); ok {
+			if n, err := strconv.Atoi(rest); err == nil && n > 0 && strconv.Itoa(n) == rest {
+				copies[n] = append(copies[n], flickr.Photo{ID: id, Title: p.Title})
+			}
+		}
+	}
+	return origs, copies, nil
 }
 
 func (f *fake) SetMeta(_ context.Context, id, title, desc string) error {
