@@ -4,16 +4,27 @@ CLI Go (nessuna dipendenza esterna) che porta su Flickr le modifiche fatte in Go
 
 ## Come funziona
 
-`scan` rileva i file locali modificati, cerca su Flickr la foto con lo stesso titolo (nome file senza `.jpg`) e applica una tabella decisionale:
+`scan` rileva i file locali (copia `X~N.jpg` nuova, oppure `X.jpg` riscritta sul posto), cerca su Flickr le foto con lo stesso titolo (nome file senza `.jpg`) e applica la tabella decisionale:
 
-| Situazione | Azione |
-|---|---|
-| Originale su Flickr senza statistiche | sostituzione del file (backup prima) |
-| Originale con statistiche (views, preferiti, commenti, note, persone, album, gruppi) | si carica la copia e l'originale va nel cestino reversibile, oppure caso `ask` |
-| Titolo ambiguo (2+ foto) o tag `guard:hidden`/`guard:review` | `ask`, mai scelta automatica |
-| Copia locale appena creata | `wait` (grazia 24h dalla mtime), `nothing-yet` se non c'e ancora nulla su Flickr |
+| Originale `X` su Flickr | Copia `X~N` su Flickr | Azione |
+|---|---|---|
+| zero statistiche | zero statistiche | tieni la copia, cestina l'originale |
+| zero statistiche | con statistiche | tieni la copia, cestina l'originale |
+| con statistiche | zero statistiche | sostituisci il file dell'originale con la copia, cestina la copia |
+| con statistiche | con statistiche | chiedi (`ask`) |
+| presente (qualsiasi) | non caricata (dopo 24 ore) | sostituisci il file dell'originale |
+| non caricato | presente | nulla |
+| `X` riscritta sul posto, presente | n/a | sostituisci il file di `X` (saltato se visivamente identico) |
 
-Le statistiche sono rilette dal vivo prima di ogni passo distruttivo. Il cestino e una foto privata con tag `flickrsync:trash=YYYY-MM-DD`; non si cancella mai se non con `purge`.
+Regole aggiuntive:
+
+- Periodo di grazia: 24 ore dalla mtime del file locale (`wait`), sia quando la copia non è ancora su Flickr, sia quando una `~N` locale più recente non è ancora arrivata (con una `~N` più vecchia già su Flickr). Passate le 24 ore, nel secondo caso il caso va in `ask`.
+- Se né originale né copia sono su Flickr il caso è `nothing-yet` per 7 giorni (poi resta "nulla").
+- `ask` anche quando: un titolo è ambiguo (2+ foto con lo stesso titolo), una copia inferiore ha statistiche, la copia ha tag `guard:hidden`/`guard:review` e la sua privacy differisce da quella dell'originale, una foto già nel cestino ha un tag guard.
+- Le foto già nel cestino (tag `flickrsync:trash=` messo dal proprietario) sono ignorate.
+- Quando si tiene la copia, questa eredita dall'originale titolo (se scritto a mano), descrizione, tag, geo, persone e privacy.
+
+Le statistiche (views, preferiti, commenti, note, persone, album, gruppi) sono rilette dal vivo prima di ogni passo distruttivo. Il cestino è una foto privata con tag `flickrsync:trash=YYYY-MM-DD`; non si cancella mai se non con `purge`.
 
 ## Comandi
 
@@ -36,18 +47,18 @@ Credenziali da env: `FLICKRGO_API_KEY`, `FLICKRGO_API_SECRET`, `FLICKR_OAUTH_TOK
 
 ## Palestra (dry-run)
 
-1. `flickr-sync status`: modalita `dry-run`, token con permessi `write`.
+1. `flickr-sync status`: modalità `dry-run`, token con permessi `write`.
 2. `flickr-sync scan --backlog`, poi `plan` e `show <caso>` per controllare cosa farebbe.
 3. In `dry-run` non si scrive su Flickr. Passare a `mode manual` e usare `approve` su pochi casi (`approve --next 3`), verificando con `log`.
 4. Solo dopo, valutare `mode auto`: il timer esegue le sole azioni non-`ask`.
 
 ## Undo
 
-`flickr-sync log` mostra le azioni; `flickr-sync undo <azione>` inverte i passi completati (anche per azioni `partial`). Un caso annullato non viene riproposto finche non si fa `retry <caso>`.
+`flickr-sync log` mostra le azioni; `flickr-sync undo <azione>` inverte i passi completati (anche per azioni `partial`). Un caso annullato non viene riproposto finché non si fa `retry <caso>`.
 
 ## Purge
 
-`purge` elenca le foto nel cestino piu vecchie di 30 giorni; con `--yes` le cancella. Serve un token con permessi `delete` (quello attuale e solo `write`).
+`purge` elenca le foto nel cestino più vecchie di 30 giorni; con `--yes` le cancella. Serve un token con permessi `delete` (quello attuale è solo `write`).
 
 ## Installazione
 
@@ -62,7 +73,7 @@ Il timer NON viene abilitato dall'installazione. Dopo la palestra: `systemctl --
 ## Sicurezza
 
 - Mai cancellare dati con statistiche: cestino reversibile, cancellazione solo con `purge` manuale.
-- Backup dell'originale prima di ogni sostituzione; ogni passo e nel log ed e annullabile.
+- Backup dell'originale prima di ogni sostituzione; ogni passo è nel log ed è annullabile.
 - Mai rendere pubblica una foto con tag `guard:hidden` o `guard:review`.
 - Nessun pixel a LLM: la skill legge solo l'output testuale della CLI.
 - Un solo processo alla volta (lock).

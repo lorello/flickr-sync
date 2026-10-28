@@ -4,6 +4,7 @@ test:
 	go test ./...
 
 build:
+	mkdir -p $(HOME)/bin
 	go build -o $(HOME)/bin/flickr-sync ./cmd/flickr-sync
 
 # Non abilita il timer: lo abilita l'utente dopo la palestra.
