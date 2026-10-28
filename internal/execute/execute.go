@@ -94,14 +94,13 @@ type run struct {
 	a        store.Action
 	appended bool
 	snaps    map[string]flickr.Snapshot
+	force    bool // decisione esplicita dell'utente (ExecuteDecision)
 }
 
 // Execute esegue la decisione di c dopo averla ri-verificata con Snapshot
 // freschi di tutte le foto di live (live puo' essere vecchio).
 func (e *Executor) Execute(ctx context.Context, c store.CaseRec, live decide.Case) (store.Action, error) {
-	switch c.Decision.Kind {
-	case decide.ReplaceOriginal, decide.KeepCopyTrashOriginal, decide.ReplaceOriginalTrashCopy:
-	default:
+	if !executable(c.Decision.Kind) {
 		return store.Action{}, fmt.Errorf("caso %s: decisione non eseguibile (kind %d)", c.ID, c.Decision.Kind)
 	}
 	fresh, snaps, err := e.refresh(ctx, live)
@@ -114,12 +113,48 @@ func (e *Executor) Execute(ctx context.Context, c store.CaseRec, live decide.Cas
 		c.Decision = d
 		return store.Action{}, e.putCase(c, "ask", &askErr{ReasonChanged})
 	}
+	return e.apply(ctx, c, fresh, snaps, d, false)
+}
 
+// ExecuteDecision esegue una decisione presa esplicitamente dall'utente
+// (comando decide). Rilegge le foto ma, a differenza di Execute, non
+// confronta d con la tabella e non si ferma se una foto da cestinare ha
+// statistiche (il cestino e' reversibile e Purge non cancella mai foto con
+// statistiche). Restano: mai allargare la visibilita' di una foto con tag
+// guard, backup prima di ogni replace, ogni passo nel log azioni.
+func (e *Executor) ExecuteDecision(ctx context.Context, c store.CaseRec, live decide.Case, d decide.Decision) (store.Action, error) {
+	if !executable(d.Kind) {
+		return store.Action{}, fmt.Errorf("caso %s: decisione non eseguibile (kind %d)", c.ID, d.Kind)
+	}
+	fresh, snaps, err := e.refresh(ctx, live)
+	if err != nil {
+		return store.Action{}, fmt.Errorf("caso %s: rilettura foto: %w", c.ID, err)
+	}
+	ids := append(append([]string{d.ReplaceTarget, d.CopyMetaFrom}, d.Keep...), d.Trash...)
+	for _, id := range ids {
+		if _, ok := snaps[id]; id != "" && !ok {
+			return store.Action{}, fmt.Errorf("caso %s: la foto %s della decisione non fa parte del caso", c.ID, id)
+		}
+	}
+	c.Decision = d
+	return e.apply(ctx, c, fresh, snaps, d, true)
+}
+
+func executable(k decide.Kind) bool {
+	switch k {
+	case decide.ReplaceOriginal, decide.KeepCopyTrashOriginal, decide.ReplaceOriginalTrashCopy:
+		return true
+	}
+	return false
+}
+
+// apply esegue d (gia' verificata) e registra l'esito.
+func (e *Executor) apply(ctx context.Context, c store.CaseRec, fresh decide.Case, snaps map[string]flickr.Snapshot, d decide.Decision, force bool) (store.Action, error) {
 	id, err := e.S.NextActionID()
 	if err != nil {
 		return store.Action{}, err
 	}
-	r := &run{e: e, ctx: ctx, snaps: snaps,
+	r := &run{e: e, ctx: ctx, snaps: snaps, force: force,
 		a: store.Action{ID: id, CaseID: c.ID, Status: "running", At: e.Now()}}
 
 	switch d.Kind {
@@ -128,9 +163,89 @@ func (e *Executor) Execute(ctx context.Context, c store.CaseRec, live decide.Cas
 	case decide.ReplaceOriginal:
 		err = r.replace(d.ReplaceTarget, fresh.Event.File.Path)
 	case decide.ReplaceOriginalTrashCopy:
-		err = r.replaceTrashCopy(fresh, d)
+		err = r.replaceTrashCopy(c.Base, fresh, d)
 	}
 	return r.finish(c, err)
+}
+
+// ManualDecision traduce la scelta dell'utente su un caso (keep-copy |
+// replace-original) in una Decision, sui dati live (foto cestinate escluse).
+// keep-copy: tiene la copia ~N piu' alta su Flickr, cestina originale e copie
+// inferiori. replace-original: sostituisce il file dell'originale col file
+// locale del caso e cestina tutte le copie su Flickr (se ce ne sono).
+// Titoli ambigui (2+ foto con lo stesso titolo) sono rifiutati.
+func ManualDecision(live decide.Case, choice string) (decide.Decision, error) {
+	row := decide.Decide(live).Row
+	var origs []flickr.Snapshot
+	for _, s := range live.Originals {
+		if !isTrashed(s) {
+			origs = append(origs, s)
+		}
+	}
+	copies := map[int]flickr.Snapshot{}
+	var nums []int
+	for n, ss := range live.Copies {
+		var keep []flickr.Snapshot
+		for _, s := range ss {
+			if !isTrashed(s) {
+				keep = append(keep, s)
+			}
+		}
+		switch len(keep) {
+		case 0:
+			continue
+		case 1:
+		default:
+			return decide.Decision{}, fmt.Errorf("titolo ambiguo: %d foto con titolo ~%d, risolvere a mano su Flickr", len(keep), n)
+		}
+		copies[n] = keep[0]
+		nums = append(nums, n)
+	}
+	sort.Ints(nums)
+	switch len(origs) {
+	case 0:
+		return decide.Decision{}, errors.New("nessun originale su Flickr: niente da decidere")
+	case 1:
+	default:
+		return decide.Decision{}, fmt.Errorf("titolo ambiguo: %d originali con lo stesso titolo, risolvere a mano su Flickr", len(origs))
+	}
+	orig := origs[0]
+	var copyIDs []string // dalla piu' alta
+	for i := len(nums) - 1; i >= 0; i-- {
+		copyIDs = append(copyIDs, copies[nums[i]].ID)
+	}
+
+	switch choice {
+	case "keep-copy":
+		if len(copyIDs) == 0 {
+			return decide.Decision{}, errors.New("nessuna copia su Flickr da tenere")
+		}
+		return decide.Decision{Kind: decide.KeepCopyTrashOriginal, Row: row,
+			Reason: fmt.Sprintf("decisione manuale: si tiene la copia ~%d", nums[len(nums)-1]),
+			Keep:   copyIDs[:1], Trash: append([]string{orig.ID}, copyIDs[1:]...), CopyMetaFrom: orig.ID}, nil
+	case "replace-original":
+		if live.Event.File.Path == "" {
+			return decide.Decision{}, errors.New("caso senza file locale")
+		}
+		if len(copyIDs) == 0 {
+			return decide.Decision{Kind: decide.ReplaceOriginal, Row: row, ReplaceTarget: orig.ID,
+				Reason: "decisione manuale: sostituzione del file dell'originale"}, nil
+		}
+		return decide.Decision{Kind: decide.ReplaceOriginalTrashCopy, Row: row, ReplaceTarget: orig.ID,
+			Reason: "decisione manuale: sostituzione del file dell'originale, copie nel cestino",
+			Keep:   []string{orig.ID}, Trash: copyIDs}, nil
+	}
+	return decide.Decision{}, fmt.Errorf("scelta %q sconosciuta (keep-copy|replace-original|skip)", choice)
+}
+
+// isTrashed: tag cestino aggiunto dal proprietario (come decide).
+func isTrashed(s flickr.Snapshot) bool {
+	for _, t := range s.Tags {
+		if strings.HasPrefix(strings.ToLower(t.Raw), trashPrefix) && t.Author != "" && t.Author == s.Owner {
+			return true
+		}
+	}
+	return false
 }
 
 func (r *run) finish(c store.CaseRec, err error) (store.Action, error) {
@@ -383,7 +498,7 @@ func (r *run) trash(id string) error {
 	if err != nil {
 		return fmt.Errorf("rilettura %s prima del cestino: %w", id, err)
 	}
-	if s.Stats.Any() {
+	if s.Stats.Any() && !r.force {
 		return &askErr{fmt.Sprintf("la foto %s da cestinare ha ora statistiche", id)}
 	}
 	tag := trashPrefix + r.e.Now().Format("2006-01-02")
@@ -406,11 +521,16 @@ func (r *run) trash(id string) error {
 	})
 }
 
-func (r *run) replaceTrashCopy(live decide.Case, d decide.Decision) error {
+func (r *run) replaceTrashCopy(caseBase string, live decide.Case, d decide.Decision) error {
 	if len(d.Trash) == 0 {
 		return &askErr{"decisione senza copia da cestinare"}
 	}
-	if top := r.snaps[d.Trash[0]]; top.Title != live.Event.File.Name.Title {
+	// Decisione manuale: il file locale del caso (anche una ~N piu' recente
+	// di quelle su Flickr) sostituisce l'originale, purche' sia della stessa foto.
+	if r.force && live.Event.File.Name.Base != caseBase {
+		return &askErr{fmt.Sprintf("il file locale %s non appartiene al caso %s", live.Event.File.Name.Title, caseBase)}
+	}
+	if top := r.snaps[d.Trash[0]]; !r.force && top.Title != live.Event.File.Name.Title {
 		return &askErr{fmt.Sprintf("il file locale %s non corrisponde alla copia su Flickr %q", live.Event.File.Name.Title, top.Title)}
 	}
 	if err := r.replace(d.ReplaceTarget, live.Event.File.Path); err != nil {
