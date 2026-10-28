@@ -56,6 +56,7 @@ type fakeFlickr struct {
 	perms    string
 	authFail bool
 	failInfo map[string]bool // getInfo fallisce (errore per foto, non di auth)
+	failMeth map[string]bool // il metodo fallisce con un errore Flickr permanente
 	nextTag  int
 	calls    map[string]int
 }
@@ -134,6 +135,10 @@ func (f *fakeFlickr) serve(w http.ResponseWriter, r *http.Request) {
 	enc := json.NewEncoder(w)
 	if f.authFail {
 		enc.Encode(map[string]any{"stat": "fail", "code": 98, "message": "Invalid auth token"})
+		return
+	}
+	if f.failMeth[m] {
+		enc.Encode(map[string]any{"stat": "fail", "code": 2, "message": "fallimento simulato"})
 		return
 	}
 	notFound := map[string]any{"stat": "fail", "code": 1, "message": "Photo not found"}

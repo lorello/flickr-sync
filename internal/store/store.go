@@ -42,6 +42,10 @@ type CaseRec struct {
 	// Live e' la fotografia del caso all'ultima valutazione (evento locale e
 	// snapshot Flickr): la usano plan/show e approve (l'esecutore la rilegge).
 	Live *decide.Case `json:",omitempty"`
+	// AfterUndo: dopo un'azione annullata (o interrotta) e' arrivata una
+	// modifica nuova. Finche' e' true ogni valutazione del caso da' "ask"
+	// (mai eseguito in automatico); lo azzerano solo `retry` e `decide`.
+	AfterUndo bool `json:",omitempty"`
 }
 
 // Step e' un passo di un'azione, con stato prima/dopo per l'undo.

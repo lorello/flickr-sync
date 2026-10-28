@@ -49,7 +49,8 @@ const (
 const usage = `uso: flickr-sync [--root DIR] [--source DIR] [--journal-dir DIR] <comando> [argomenti]
 
 comandi:
-  scan [--backlog]                      rileva le modifiche locali e valuta i casi
+  scan [--backlog] [--limit N]          rileva le modifiche locali e valuta i casi
+                                        (--limit: al massimo N foto con eventi per run)
   plan                                  casi pending, wait, nothing-yet e ask
   pending                               solo i casi ask (decisioni in attesa)
   show <caso>                           dettaglio di un caso
@@ -271,6 +272,9 @@ func hasTagPrefix(s flickr.Snapshot, prefix string) bool {
 
 // photoBrief: "<id> (v12 f1 c0, pubblica)"; statistiche extra e flag solo se presenti.
 func photoBrief(s flickr.Snapshot) string {
+	if s.Partial {
+		return s.ID + " (non letta)"
+	}
 	st := s.Stats
 	b := fmt.Sprintf("v%d f%d c%d", st.Views, st.Faves, st.Comments)
 	for _, x := range []struct {
@@ -426,7 +430,17 @@ func (a *app) cmdShow(_ context.Context, args []string) error {
 	a.out("stato: %s", c.Status)
 	a.out("decisione: %s  %s  %s", rowStr(c.Decision.Row), kindSlug(c.Decision.Kind), c.Decision.Reason)
 	if c.ActionID != "" {
-		a.out("azione: %s", c.ActionID)
+		line := "azione: " + c.ActionID
+		if x, err := a.st.Action(c.ActionID); err == nil {
+			line += " (" + x.Status + ")"
+			if interruptedStatus(x.Status) {
+				line += fmt.Sprintf(" — interrotta a metà: annullarla con `flickr-sync undo %s`", x.ID)
+			}
+		}
+		a.out("%s", line)
+	}
+	if c.AfterUndo {
+		a.out("dopo annullamento: sì — resta da decidere a mano (`flickr-sync retry %s` per rivalutarlo)", c.ID)
 	}
 	if !c.Updated.IsZero() {
 		a.out("aggiornato: %s", c.Updated.Local().Format("2006-01-02 15:04"))
@@ -437,6 +451,10 @@ func (a *app) cmdShow(_ context.Context, args []string) error {
 	f := c.Live.Event.File
 	a.out("evento: %s  file: %s  mtime: %s", c.Live.Event.Kind, f.Path, f.ModTime.Local().Format("2006-01-02 15:04"))
 	show := func(label string, s flickr.Snapshot) {
+		if s.Partial {
+			a.out("%s  %s  %q  non letta (solo ricerca)  %s", label, s.ID, s.Title, report.PhotoURL(s.ID))
+			return
+		}
 		var tags []string
 		for _, t := range s.Tags {
 			tags = append(tags, t.Raw)
@@ -563,6 +581,16 @@ func (a *app) buildLive(ctx context.Context, base string, ev local.Event) (decid
 		return decide.Case{}, fmt.Errorf("ricerca su Flickr: %w", err)
 	}
 	live := decide.Case{Event: ev, LocalCopyMTime: ev.File.ModTime, Now: a.now(), Copies: map[int][]flickr.Snapshot{}}
+	if len(origs) == 0 {
+		// Senza originale Decide guarda solo se le copie ci sono (riga 6 o
+		// "niente ancora"): nessuno Snapshot, la chiave API e' condivisa.
+		for n, ps := range copies {
+			for _, p := range ps {
+				live.Copies[n] = append(live.Copies[n], flickr.Snapshot{ID: p.ID, Title: p.Title, Uploaded: p.Uploaded, Partial: true})
+			}
+		}
+		return live, nil
+	}
 	for _, p := range origs {
 		s, err := fc.Snapshot(ctx, p.ID)
 		if err != nil {
@@ -608,12 +636,22 @@ func (a *app) evaluate(ctx context.Context, base string, ev local.Event, old *st
 			d.Reason += " (nessun caricamento entro 7 giorni)"
 		}
 	}
-	if forceAsk && old != nil {
+	afterUndo := false
+	if old != nil && (forceAsk || old.AfterUndo) {
+		actStatus := old.Status
+		if x, err := a.st.Action(old.ActionID); err == nil {
+			actStatus = x.Status
+		}
 		d.Reason = fmt.Sprintf("nuova modifica dopo l'azione %s (%s): serve una decisione; proposta: %s — %s",
-			old.ActionID, old.Status, kindSlug(d.Kind), d.Reason)
+			old.ActionID, actStatus, kindSlug(d.Kind), d.Reason)
+		if interruptedStatus(actStatus) {
+			d.Reason += fmt.Sprintf(" — azione %s interrotta a metà: annullarla con `flickr-sync undo %s`, poi `flickr-sync retry %s`",
+				old.ActionID, old.ActionID, base)
+		}
 		d.Kind, status = decide.Ask, "ask"
+		afterUndo = true
 	}
-	rec := store.CaseRec{ID: base, Base: base, Status: status, Decision: d, Live: &live, Updated: a.now()}
+	rec := store.CaseRec{ID: base, Base: base, Status: status, Decision: d, Live: &live, Updated: a.now(), AfterUndo: afterUndo}
 	prevStatus := ""
 	if old != nil {
 		rec.ActionID, prevStatus = old.ActionID, old.Status
@@ -649,6 +687,23 @@ func (a *app) checkRewritten(ctx context.Context, ev local.Event, live decide.Ca
 // e se ne apre uno nuovo col testo giusto.
 func (a *app) caseTask(c store.CaseRec, prevStatus string) {
 	var err error
+	if x, ok := a.interruptedAction(c); ok && c.Status != "done" && c.Status != "undone" {
+		// azione interrotta ancora da annullare: il blocco DOING resta aperto
+		// (si chiude con undo o con un'esecuzione riuscita) e dice cosa fare.
+		text := fmt.Sprintf("azione interrotta a metà su %s (azione #%s)", caseLink(c), x.ID)
+		cmd := fmt.Sprintf("`flickr-sync undo %s` oppure `flickr-sync retry %s`", x.ID, c.ID)
+		if x.Status == "undo_partial" || x.Status == "undoing" {
+			text = fmt.Sprintf("annullamento interrotto a metà su %s (azione #%s)", caseLink(c), x.ID)
+			cmd = fmt.Sprintf("`flickr-sync undo %s`", x.ID)
+		}
+		if c.Status == "ask" {
+			text += " — poi decidere: " + c.Decision.Reason
+		}
+		if err := a.rep.SwitchTo(c.ID, "DOING", text, cmd); err != nil {
+			a.warn("journal: %v", err)
+		}
+		return
+	}
 	if prevStatus != "" && prevStatus != c.Status {
 		err = a.rep.Task(c.ID, "DONE", "", "")
 	}
@@ -672,6 +727,60 @@ func (a *app) caseTask(c store.CaseRec, prevStatus string) {
 	if err != nil {
 		a.warn("journal: %v", err)
 	}
+}
+
+// interruptedStatus: azione rimasta a meta' (da annullare o rilanciare).
+func interruptedStatus(st string) bool {
+	switch st {
+	case "partial", "running", "undoing", "undo_partial":
+		return true
+	}
+	return false
+}
+
+// interruptedAction: l'azione registrata nel caso, se e' rimasta a meta'.
+func (a *app) interruptedAction(c store.CaseRec) (store.Action, bool) {
+	if c.ActionID == "" {
+		return store.Action{}, false
+	}
+	x, err := a.st.Action(c.ActionID)
+	if err != nil || !interruptedStatus(x.Status) {
+		return store.Action{}, false
+	}
+	return x, true
+}
+
+// latestAction: l'azione piu' recente del caso (ok=false se nessuna).
+func (a *app) latestAction(caseID string) (store.Action, bool, error) {
+	acts, err := a.st.Actions()
+	if err != nil {
+		return store.Action{}, false, err
+	}
+	var last store.Action
+	found := false
+	for _, x := range acts {
+		if x.CaseID == caseID {
+			last, found = x, true
+		}
+	}
+	return last, found, nil
+}
+
+// blockedByRunning: errore se l'ultima azione del caso e' rimasta "running"
+// (processo ucciso a meta') o "undoing" (undo ucciso a meta').
+func (a *app) blockedByRunning(caseID string) error {
+	x, ok, err := a.latestAction(caseID)
+	if err != nil {
+		return err
+	}
+	switch {
+	case !ok:
+	case x.Status == "running":
+		return fail("azione %s interrotta: usare flickr-sync undo %s o retry", x.ID, x.ID)
+	case x.Status == "undoing":
+		return fail("annullamento dell'azione %s interrotto: rilanciare flickr-sync undo %s", x.ID, x.ID)
+	}
+	return nil
 }
 
 // approveTask: in manual un solo TODO "approve" con i casi pronti; DONE a zero.
@@ -743,11 +852,25 @@ func refreshEvent(c store.CaseRec) (local.Event, error) {
 
 // better: nell'evento rappresentativo di una foto la copia ~N piu' alta
 // vince su una riscrittura dell'originale.
+// A parita' di ~N (stesso file in due alberi, es. Camera/ e radice) vince
+// la mtime piu' recente, poi il path lessicograficamente ultimo: scelta
+// deterministica che favorisce la modifica piu' nuova.
 func better(ev, cur local.Event) bool {
 	if ev.Kind != cur.Kind {
 		return ev.Kind == local.CopyAppeared
 	}
-	return ev.File.Name.Copy > cur.File.Name.Copy
+	return newerFile(ev.File, cur.File)
+}
+
+// newerFile: f batte cur per ~N, poi mtime, poi path.
+func newerFile(f, cur local.File) bool {
+	if f.Name.Copy != cur.Name.Copy {
+		return f.Name.Copy > cur.Name.Copy
+	}
+	if !f.ModTime.Equal(cur.ModTime) {
+		return f.ModTime.After(cur.ModTime)
+	}
+	return f.Path > cur.Path
 }
 
 func (a *app) countAsk() int {
@@ -770,8 +893,14 @@ func (a *app) cmdScan(ctx context.Context, args []string) error {
 	fs := flag.NewFlagSet("scan", flag.ContinueOnError)
 	fs.SetOutput(a.stderr)
 	backlog := fs.Bool("backlog", false, "tratta tutti i file come arretrato")
-	if err := fs.Parse(args); err != nil {
-		return fail("uso: scan [--backlog]")
+	limit := fs.Int("limit", 0, "al massimo N foto con eventi in questo run (le altre al prossimo scan)")
+	if err := fs.Parse(args); err != nil || fs.NArg() > 0 {
+		return fail("uso: scan [--backlog] [--limit N]")
+	}
+	limitSet := false
+	fs.Visit(func(f *flag.Flag) { limitSet = limitSet || f.Name == "limit" })
+	if limitSet && *limit < 1 {
+		return fail("--limit deve essere almeno 1")
 	}
 	files, err := local.Scan(a.source)
 	if err != nil {
@@ -840,7 +969,7 @@ func (a *app) cmdScan(ctx context.Context, args []string) error {
 		bases = append(bases, b)
 	}
 	sort.Strings(bases)
-	evaluated := 0
+	evaluated, withEvents, deferred := 0, 0, 0
 	var runPending []string
 	for _, b := range bases {
 		old, exists := byID[b]
@@ -886,6 +1015,15 @@ func (a *app) cmdScan(ctx context.Context, args []string) error {
 		default:
 			ev = best(evs[b])
 		}
+		if len(evs[b]) > 0 {
+			if *limit > 0 && withEvents >= *limit {
+				// oltre il limite: stato file non salvato, si ripresenta dopo
+				retryLater(b)
+				deferred++
+				continue
+			}
+			withEvents++
+		}
 		rec, err := a.evaluate(ctx, b, ev, op, forceAsk)
 		if err != nil {
 			if isAuth(err) || ctx.Err() != nil {
@@ -923,7 +1061,11 @@ func (a *app) cmdScan(ctx context.Context, args []string) error {
 	a.approveTask()
 	a.rep.Pending(a.countAsk())
 	a.rep.Batch(executed)
-	a.out("scan: %d eventi, %d casi valutati, %d azioni eseguite", len(events), evaluated, executed)
+	summary := fmt.Sprintf("scan: %d eventi, %d casi valutati, %d azioni eseguite", len(events), evaluated, executed)
+	if deferred > 0 {
+		summary += fmt.Sprintf(", %d rimandati al prossimo scan (--limit)", deferred)
+	}
+	a.out("%s", summary)
 	return nil
 }
 
@@ -956,7 +1098,7 @@ func (a *app) newestLocal(base string) (local.Event, error) {
 	var pick *local.File
 	for i := range files {
 		f := &files[i]
-		if f.Name.Base == base && (pick == nil || f.Name.Copy > pick.Name.Copy) {
+		if f.Name.Base == base && (pick == nil || newerFile(*f, *pick)) {
 			pick = f
 		}
 	}
@@ -994,6 +1136,10 @@ func (a *app) executePending(ctx context.Context, ids []string) (int, error) {
 			continue
 		case c.Live == nil:
 			errs = append(errs, fmt.Errorf("caso %s senza dati: rilanciare retry %s", id, id))
+			continue
+		}
+		if err := a.blockedByRunning(id); err != nil {
+			errs = append(errs, fmt.Errorf("caso %s: %w", id, err))
 			continue
 		}
 		act, err := ex.Execute(ctx, c, *c.Live)
@@ -1137,6 +1283,7 @@ func (a *app) cmdDecide(ctx context.Context, args []string) error {
 	default:
 		return fail("caso %s in stato %s: niente da decidere (usare undo o retry)", id, c.Status)
 	}
+	c.AfterUndo = false // decisione esplicita dell'utente
 	if choice == "skip" {
 		prevStatus := c.Status
 		c.Status, c.Updated = "skipped", a.now()
@@ -1152,6 +1299,9 @@ func (a *app) cmdDecide(ctx context.Context, args []string) error {
 	}
 	if a.st.Mode() == store.ModeDryRun {
 		return fail("modalità dry-run: decide %s rifiutato (passare a manual con `flickr-sync mode manual`)", choice)
+	}
+	if err := a.blockedByRunning(id); err != nil {
+		return err
 	}
 	ev, err := refreshEvent(c)
 	if err != nil {
@@ -1217,6 +1367,19 @@ func (a *app) cmdRetry(ctx context.Context, args []string) error {
 	if err != nil {
 		return err
 	}
+	// azione rimasta "running" (processo ucciso a meta'): la si chiude come
+	// interrotta (partial), cosi' resta annullabile e il caso si rivaluta.
+	if x, ok, err := a.latestAction(c.ID); err != nil {
+		return err
+	} else if ok && x.Status == "running" {
+		x.Status = "partial"
+		if err := a.st.AppendAction(x); err != nil {
+			return err
+		}
+		c.ActionID = x.ID
+		a.out("azione %s segnata come interrotta (partial): annullabile con `flickr-sync undo %s`", x.ID, x.ID)
+	}
+	c.AfterUndo = false // retry: rivalutazione esplicita chiesta dall'utente
 	rec, err := a.evaluate(ctx, c.ID, ev, &c, false)
 	if err != nil {
 		return err

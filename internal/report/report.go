@@ -123,10 +123,10 @@ func (r *Report) Done(a store.Action, c store.CaseRec) {
 	case "done", "undone":
 		err = r.Task(c.ID, "DONE", "", "")
 	case "partial":
-		err = r.switchTo(c.ID, "DOING", fmt.Sprintf("azione interrotta a metà su %s (azione #%s)", link, a.ID),
+		err = r.SwitchTo(c.ID, "DOING", fmt.Sprintf("azione interrotta a metà su %s (azione #%s)", link, a.ID),
 			fmt.Sprintf("`flickr-sync undo %s` oppure `flickr-sync retry %s`", a.ID, c.ID))
 	case "undo_partial":
-		err = r.switchTo(c.ID, "DOING", fmt.Sprintf("annullamento interrotto a metà su %s (azione #%s)", link, a.ID),
+		err = r.SwitchTo(c.ID, "DOING", fmt.Sprintf("annullamento interrotto a metà su %s (azione #%s)", link, a.ID),
 			fmt.Sprintf("`flickr-sync undo %s`", a.ID))
 	}
 	if err != nil {
@@ -290,10 +290,10 @@ func (r *Report) Task(key, marker, text, cmd string) error {
 	return r.appendToday(fmt.Sprintf("- %s flickr-sync: %s\n\tflickr-sync:: %s\n\tcomando:: %s\n", marker, text, key, cmd))
 }
 
-// switchTo: se il blocco aperto di key ha un altro marcatore (es. TODO
+// SwitchTo: se il blocco aperto di key ha un altro marcatore (es. TODO
 // "decidere su" e ora l'azione e' interrotta) lo chiude (DONE) e ne appende
 // uno nuovo col testo giusto; con lo stesso marcatore non fa nulla.
-func (r *Report) switchTo(key, marker, text, cmd string) error {
+func (r *Report) SwitchTo(key, marker, text, cmd string) error {
 	f, err := r.find(key)
 	if err != nil {
 		return err

@@ -72,7 +72,7 @@ func TestTrashAndUndoPreservePerms(t *testing.T) {
 		}
 	}
 	want := []string{
-		"SetPerms c {true false false} 0/1", // copia prende la privacy dell'originale
+		"SetPerms c {true false false} 0/1",  // copia prende la privacy dell'originale
 		"SetPerms o {false false false} 1/0", // cestino
 		"SetPerms o {true false false} 1/0",  // undo cestino
 		"SetPerms c {false false false} 0/1", // undo privacy copia

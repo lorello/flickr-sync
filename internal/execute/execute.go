@@ -278,7 +278,8 @@ func (r *run) finish(c store.CaseRec, err error) (store.Action, error) {
 		caseStatus = "ask"
 		c.Decision.Reason = ask.reason
 		if r.appended {
-			c.Decision.Reason += fmt.Sprintf(" — azione %s interrotta a metà: annullarla con `flickr-sync undo %s` prima di decidere", r.a.ID, r.a.ID)
+			c.Decision.Reason += fmt.Sprintf(" — azione %s interrotta a metà: annullarla con `flickr-sync undo %s`, poi `flickr-sync retry %s`",
+				r.a.ID, r.a.ID, c.ID)
 		}
 	case err != nil:
 		caseStatus = "partial"
