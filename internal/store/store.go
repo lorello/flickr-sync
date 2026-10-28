@@ -1,0 +1,307 @@
+// Package store e' lo stato locale di flickr-sync: file visti, casi, log
+// azioni (JSONL append-only), modalita' e contatore notifiche. Tutto sotto
+// una root (di norma ~/.local/share/flickr-sync), dir 0700, file 0600.
+package store
+
+import (
+	"bufio"
+	"bytes"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"sort"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"flickrsync/internal/decide"
+	"flickrsync/internal/local"
+)
+
+const (
+	dirPerm  = 0o700
+	filePerm = 0o600
+
+	ModeDryRun = "dry-run"
+	ModeManual = "manual"
+	ModeAuto   = "auto"
+)
+
+// CaseRec e' lo stato di un caso (uno per foto base; ID == Base).
+// Status: pending|wait|ask|done|partial|undone|skipped.
+type CaseRec struct {
+	ID, Base string
+	Status   string
+	Decision decide.Decision
+	ActionID string
+	Updated  time.Time
+}
+
+// Step e' un passo di un'azione, con stato prima/dopo per l'undo.
+type Step struct {
+	Op, PhotoID   string
+	Before, After json.RawMessage
+	Done          bool
+}
+
+// Action e' un'azione eseguita (o in corso) su un caso.
+type Action struct {
+	ID         string // a0001...
+	CaseID     string
+	Steps      []Step
+	Status     string
+	At         time.Time
+	MotionNote bool
+}
+
+// Store gestisce i file di stato. Sicuro per uso concorrente nel processo.
+type Store struct {
+	root string
+	mu   sync.Mutex
+}
+
+// Open crea la root se manca.
+func Open(root string) (*Store, error) {
+	if err := os.MkdirAll(root, dirPerm); err != nil {
+		return nil, err
+	}
+	return &Store{root: root}, nil
+}
+
+func (s *Store) path(name string) string { return filepath.Join(s.root, name) }
+
+// writeAtomic: tmp nella stessa dir + fsync + rename.
+func (s *Store) writeAtomic(name string, data []byte) error {
+	f, err := os.CreateTemp(s.root, name+".tmp*")
+	if err != nil {
+		return err
+	}
+	tmp := f.Name()
+	defer os.Remove(tmp)
+	if err := f.Chmod(filePerm); err != nil {
+		f.Close()
+		return err
+	}
+	if _, err := f.Write(data); err != nil {
+		f.Close()
+		return err
+	}
+	if err := f.Sync(); err != nil {
+		f.Close()
+		return err
+	}
+	if err := f.Close(); err != nil {
+		return err
+	}
+	return os.Rename(tmp, s.path(name))
+}
+
+func (s *Store) saveJSON(name string, v any) error {
+	b, err := json.MarshalIndent(v, "", "  ")
+	if err != nil {
+		return err
+	}
+	return s.writeAtomic(name, b)
+}
+
+// loadJSON: file mancante = valore zero.
+func (s *Store) loadJSON(name string, v any) error {
+	b, err := os.ReadFile(s.path(name))
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	return json.Unmarshal(b, v)
+}
+
+// ---- files.json ----
+
+func (s *Store) Files() map[string]local.FileState {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	m := map[string]local.FileState{}
+	_ = s.loadJSON("files.json", &m)
+	if m == nil {
+		m = map[string]local.FileState{}
+	}
+	return m
+}
+
+func (s *Store) SaveFiles(m map[string]local.FileState) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.saveJSON("files.json", m)
+}
+
+// ---- cases.json ----
+
+func (s *Store) loadCases() map[string]CaseRec {
+	m := map[string]CaseRec{}
+	_ = s.loadJSON("cases.json", &m)
+	if m == nil {
+		m = map[string]CaseRec{}
+	}
+	return m
+}
+
+// Cases ritorna i casi ordinati per ID.
+func (s *Store) Cases() []CaseRec {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	m := s.loadCases()
+	out := make([]CaseRec, 0, len(m))
+	for _, c := range m {
+		out = append(out, c)
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].ID < out[j].ID })
+	return out
+}
+
+// PutCase inserisce o sostituisce il caso con quell'ID.
+func (s *Store) PutCase(c CaseRec) error {
+	if c.ID == "" {
+		return errors.New("store: empty case id")
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	m := s.loadCases()
+	m[c.ID] = c
+	return s.saveJSON("cases.json", m)
+}
+
+// ---- actions.jsonl ----
+
+func (s *Store) readActions() (map[string]Action, error) {
+	out := map[string]Action{}
+	f, err := os.Open(s.path("actions.jsonl"))
+	if errors.Is(err, os.ErrNotExist) {
+		return out, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	sc := bufio.NewScanner(f)
+	sc.Buffer(make([]byte, 1<<20), 64<<20)
+	for sc.Scan() {
+		line := bytes.TrimSpace(sc.Bytes())
+		if len(line) == 0 {
+			continue
+		}
+		var a Action
+		if err := json.Unmarshal(line, &a); err != nil {
+			return nil, fmt.Errorf("actions.jsonl: %w", err)
+		}
+		out[a.ID] = a // l'ultima riga vince
+	}
+	return out, sc.Err()
+}
+
+// AppendAction aggiunge una riga al log (O_APPEND, fsync).
+func (s *Store) AppendAction(a Action) error {
+	if a.ID == "" {
+		return errors.New("store: empty action id")
+	}
+	b, err := json.Marshal(a)
+	if err != nil {
+		return err
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	f, err := os.OpenFile(s.path("actions.jsonl"), os.O_APPEND|os.O_CREATE|os.O_WRONLY, filePerm)
+	if err != nil {
+		return err
+	}
+	if _, err := f.Write(append(b, '\n')); err != nil {
+		f.Close()
+		return err
+	}
+	if err := f.Sync(); err != nil {
+		f.Close()
+		return err
+	}
+	return f.Close()
+}
+
+// Action ritorna l'ultima versione dell'azione id.
+func (s *Store) Action(id string) (Action, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	m, err := s.readActions()
+	if err != nil {
+		return Action{}, err
+	}
+	a, ok := m[id]
+	if !ok {
+		return Action{}, fmt.Errorf("azione %s non trovata", id)
+	}
+	return a, nil
+}
+
+// NextActionID: "a" + (max numero nel log + 1), almeno 4 cifre.
+func (s *Store) NextActionID() (string, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	m, err := s.readActions()
+	if err != nil {
+		return "", err
+	}
+	max := 0
+	for id := range m {
+		if n, err := strconv.Atoi(strings.TrimPrefix(id, "a")); err == nil && n > max {
+			max = n
+		}
+	}
+	return fmt.Sprintf("a%04d", max+1), nil
+}
+
+// BackupDir e' la cartella dei backup di un'azione (non la crea).
+func (s *Store) BackupDir(actionID string) string {
+	return filepath.Join(s.root, "backup", actionID)
+}
+
+// ---- mode.json / notify.json ----
+
+func (s *Store) Mode() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var v struct{ Mode string }
+	if err := s.loadJSON("mode.json", &v); err != nil {
+		return ModeDryRun
+	}
+	switch v.Mode {
+	case ModeManual, ModeAuto:
+		return v.Mode
+	}
+	return ModeDryRun
+}
+
+func (s *Store) SetMode(m string) error {
+	switch m {
+	case ModeDryRun, ModeManual, ModeAuto:
+	default:
+		return fmt.Errorf("modalita' %q non valida (dry-run|manual|auto)", m)
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.saveJSON("mode.json", struct{ Mode string }{m})
+}
+
+func (s *Store) NotifyCount() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var v struct{ Count int }
+	_ = s.loadJSON("notify.json", &v)
+	return v.Count
+}
+
+func (s *Store) SetNotifyCount(n int) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.saveJSON("notify.json", struct{ Count int }{n})
+}

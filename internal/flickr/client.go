@@ -27,6 +27,8 @@ const (
 	// DefaultBaseURL e' l'host di produzione; iniettabile per i test.
 	DefaultBaseURL = "https://api.flickr.com"
 	restPath       = "/services/rest"
+	// DefaultUploadBaseURL e' l'host di upload/replace; iniettabile per i test.
+	DefaultUploadBaseURL = "https://up.flickr.com"
 
 	maxAttempts    = 4 // 1 tentativo + 3 retry
 	retryBaseDelay = 2 * time.Second
@@ -92,17 +94,18 @@ func isTransient(err error) bool {
 
 // Config raccoglie credenziali e base URL.
 type Config struct {
-	BaseURL     string // vuoto = DefaultBaseURL
-	APIKey      string
-	APISecret   string
-	Token       string
-	TokenSecret string
-	HTTPClient  *http.Client // opzionale
+	BaseURL       string // vuoto = DefaultBaseURL
+	UploadBaseURL string // vuoto = DefaultUploadBaseURL
+	APIKey        string
+	APISecret     string
+	Token         string
+	TokenSecret   string
+	HTTPClient    *http.Client // opzionale
 }
 
 // Client parla con Flickr firmando OAuth 1.0a.
 type Client struct {
-	baseURL                         string
+	baseURL, uploadURL              string
 	key, secret, token, tokenSecret string
 	http                            *http.Client
 	sleep                           func(time.Duration)
@@ -118,8 +121,12 @@ func New(cfg Config) *Client {
 	if base == "" {
 		base = DefaultBaseURL
 	}
+	up := strings.TrimRight(cfg.UploadBaseURL, "/")
+	if up == "" {
+		up = DefaultUploadBaseURL
+	}
 	return &Client{
-		baseURL: base, key: cfg.APIKey, secret: cfg.APISecret,
+		baseURL: base, uploadURL: up, key: cfg.APIKey, secret: cfg.APISecret,
 		token: cfg.Token, tokenSecret: cfg.TokenSecret,
 		http: hc, sleep: time.Sleep,
 	}
