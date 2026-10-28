@@ -23,6 +23,9 @@ Regole aggiuntive:
 - `ask` anche quando: un titolo è ambiguo (2+ foto con lo stesso titolo), una copia inferiore ha statistiche, la copia ha tag `guard:hidden`/`guard:review` e la sua privacy differisce da quella dell'originale, una foto già nel cestino ha un tag guard.
 - Le foto già nel cestino (tag `flickrsync:trash=` messo dal proprietario) sono ignorate.
 - Quando si tiene la copia, questa eredita dall'originale titolo (se scritto a mano), descrizione, tag, geo, persone e privacy.
+- Prima di eseguire un caso `pending` (`approve`, timer) l'esecutore rifà la ricerca per titolo e rilegge tutte le foto: una copia caricata dopo lo scan entra nel caso e, se cambia la decisione, il caso va in `ask` senza scrivere nulla.
+- Se c'è una copia ma nessun originale su Flickr basta la presenza (riga 6 o `nothing-yet`): le foto non vengono lette (`show` le segna `non letta`).
+- A parità di `~N` (stesso file in due cartelle, es. `Camera/` e radice) vale il file con mtime più recente, poi il path lessicograficamente ultimo.
 
 Le statistiche (views, preferiti, commenti, note, persone, album, gruppi) sono rilette dal vivo prima di ogni passo distruttivo. Il cestino è una foto privata con tag `flickrsync:trash=YYYY-MM-DD`; non si cancella mai se non con `purge`.
 
@@ -30,7 +33,7 @@ Le statistiche (views, preferiti, commenti, note, persone, album, gruppi) sono r
 
 ```
 flickr-sync [--root DIR] [--source DIR] [--journal-dir DIR] <comando>
-  scan [--backlog]       rileva e valuta
+  scan [--backlog] [--limit N]   rileva e valuta (--limit: al massimo N foto con eventi)
   plan | pending         casi in coda (pending, wait, nothing-yet, ask) | solo ask
   show <caso>            dettaglio
   approve <caso>... | approve --next N
@@ -48,17 +51,28 @@ Credenziali da env: `FLICKRGO_API_KEY`, `FLICKRGO_API_SECRET`, `FLICKR_OAUTH_TOK
 ## Palestra (dry-run)
 
 1. `flickr-sync status`: modalità `dry-run`, token con permessi `write`.
-2. `flickr-sync scan --backlog`, poi `plan` e `show <caso>` per controllare cosa farebbe.
+2. `flickr-sync --journal-dir /tmp/flickr-sync-journal scan --backlog --limit 20`, poi `plan` e `show <caso>` per controllare cosa farebbe. `--limit N` tratta al massimo N foto con eventi per run: le altre non vengono segnate come viste in `files.json` e si ripresentano allo scan successivo (l'output dice quante ne sono state rimandate).
 3. In `dry-run` non si scrive su Flickr. Passare a `mode manual` e usare `approve` su pochi casi (`approve --next 3`), verificando con `log`.
 4. Solo dopo, valutare `mode auto`: il timer esegue le sole azioni non-`ask`.
 
+## Chiamate API
+
+La chiave API è condivisa con flickr-motion-scanner (limite Flickr ~3600 chiamate/ora per chiave): il client lascia almeno 1 secondo fra due chiamate REST (`Config.MinInterval`, impostato da `NewFromEnv`; upload/replace e download dei file non sono rallentati). Per l'arretrato usare `scan --limit N`.
+
 ## Undo
 
-`flickr-sync log` mostra le azioni; `flickr-sync undo <azione>` inverte i passi completati (anche per azioni `partial`). Un caso annullato non viene riproposto finché non si fa `retry <caso>`.
+`flickr-sync log` mostra le azioni; `flickr-sync undo <azione>` inverte i passi completati (anche per azioni `partial`). Regole:
+
+- **Ordine**: per uno stesso caso si annulla dalla più recente; un undo di un'azione più vecchia viene rifiutato ("annullare prima l'azione più recente …").
+- Un caso annullato non viene riproposto finché non si fa `retry <caso>`.
+- **Dopo un undo** (o un'azione interrotta) una modifica nuova porta il caso in `ask` con `AfterUndo`: da lì ogni valutazione (nuovi eventi, `scan --backlog`) dà ancora `ask` e il timer non lo esegue mai; lo sbloccano solo `retry <caso>` o `decide <caso> …`.
+- **Azione interrotta** (`partial`): il blocco `DOING` "azione interrotta a metà" resta aperto nel journal finché l'azione non è annullata o il caso eseguito; `show` e il motivo dell'`ask` citano l'azione e il comando `flickr-sync undo <id>`.
+- **Processo ucciso a metà** (azione rimasta `running`): `approve` e `decide` rifiutano il caso; `undo <id>` la annulla, `retry <caso>` la chiude come `partial` e rivaluta il caso.
+- **Privacy e permessi**: ogni `setPerms` (cestino, privacy ereditata dalla copia, undo) ripassa `perm_comment`/`perm_addmeta` letti dalla foto, che quindi non cambiano; i valori sono salvati nel log per l'undo. Solo se Flickr non li riporta si usano 3 (commenti: tutti) e 2 (metadati: contatti).
 
 ## Purge
 
-`purge` elenca le foto nel cestino più vecchie di 30 giorni; con `--yes` le cancella. Serve un token con permessi `delete` (quello attuale è solo `write`).
+`purge` elenca le foto nel cestino più vecchie di 30 giorni; con `--yes` le cancella. Esclude (e segnala) le foto con tag guard, con statistiche, e quelle tornate visibili (pubbliche, amici o famiglia: "di nuovo visibile"). Serve un token con permessi `delete` (quello attuale è solo `write`).
 
 ## Installazione
 
