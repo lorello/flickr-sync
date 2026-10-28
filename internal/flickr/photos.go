@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"strconv"
+	"strings"
 	"time"
 )
 
@@ -67,6 +68,55 @@ type Snapshot struct {
 // non deve sceglierne una a caso).
 func (c *Client) FindByTitle(ctx context.Context, title string, taken time.Time) ([]Photo, error) {
 	var out []Photo
+	err := c.searchWindow(ctx, taken, func(p Photo) {
+		if p.Title == title {
+			out = append(out, p)
+		}
+	})
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+// FindByBase fa una sola ricerca (paginata, finestra di 36h su taken) e
+// raggruppa i risultati: titolo == base -> originals; titolo == base+"~N"
+// (N intero >= 1, forma canonica senza zeri iniziali) -> copies[N].
+// Come FindByTitle ritorna tutte le foto con lo stesso titolo.
+func (c *Client) FindByBase(ctx context.Context, base string, taken time.Time) ([]Photo, map[int][]Photo, error) {
+	var originals []Photo
+	copies := map[int][]Photo{}
+	err := c.searchWindow(ctx, taken, func(p Photo) {
+		if p.Title == base {
+			originals = append(originals, p)
+			return
+		}
+		if n := copyNumber(p.Title, base); n > 0 {
+			copies[n] = append(copies[n], p)
+		}
+	})
+	if err != nil {
+		return nil, nil, err
+	}
+	return originals, copies, nil
+}
+
+// copyNumber ritorna N se title == base+"~N" con N >= 1 canonico, altrimenti 0.
+func copyNumber(title, base string) int {
+	if !strings.HasPrefix(title, base+"~") {
+		return 0
+	}
+	rest := title[len(base)+1:]
+	n, err := strconv.Atoi(rest)
+	if err != nil || n < 1 || strconv.Itoa(n) != rest {
+		return 0
+	}
+	return n
+}
+
+// searchWindow chiama photos.search su tutte le pagine della finestra di
+// scatto taken±36h e passa ogni risultato a fn.
+func (c *Client) searchWindow(ctx context.Context, taken time.Time, fn func(Photo)) error {
 	for page := 1; ; page++ {
 		res, err := c.call(ctx, "flickr.photos.search", map[string]string{
 			"user_id":        "me",
@@ -77,22 +127,19 @@ func (c *Client) FindByTitle(ctx context.Context, title string, taken time.Time)
 			"page":           strconv.Itoa(page),
 		}, false)
 		if err != nil {
-			return nil, c.permanent(ctx, err)
+			return c.permanent(ctx, err)
 		}
 		photos := obj(res["photos"])
 		raw, isList := photos["photo"].([]any)
 		if !isList {
-			return nil, errors.New("flickr: search response lacks photos.photo")
+			return errors.New("flickr: search response lacks photos.photo")
 		}
 		for _, it := range raw {
 			p := obj(it)
-			if asStr(p["title"]) != title {
-				continue
-			}
-			out = append(out, Photo{ID: asStr(p["id"]), Title: title, Uploaded: unixOrZero(p["dateupload"])})
+			fn(Photo{ID: asStr(p["id"]), Title: asStr(p["title"]), Uploaded: unixOrZero(p["dateupload"])})
 		}
 		if int64(page) >= asInt(photos["pages"]) {
-			return out, nil
+			return nil
 		}
 	}
 }

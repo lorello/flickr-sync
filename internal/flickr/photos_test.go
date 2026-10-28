@@ -3,6 +3,7 @@ package flickr
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -241,5 +242,62 @@ func TestRetryTransient(t *testing.T) {
 	})
 	if p, err := c.CheckPerms(context.Background()); err != nil || p != "read" || n != 3 {
 		t.Fatalf("%q %v %d", p, err, n)
+	}
+}
+
+func TestFindByBaseGroupsOriginalsAndCopies(t *testing.T) {
+	c, f := newFake(t, map[string]func(url.Values) any{
+		"flickr.photos.search": func(q url.Values) any {
+			p, _ := strconv.Atoi(q.Get("page"))
+			photos := []any{
+				map[string]any{"id": "1", "title": "X.MP", "dateupload": "1700000000"},
+				map[string]any{"id": "2", "title": "X.MP~2", "dateupload": "1700000100"},
+				map[string]any{"id": "3", "title": "X.MP~10", "dateupload": "1"},
+				map[string]any{"id": "4", "title": "X.MP~0", "dateupload": "1"},
+				map[string]any{"id": "5", "title": "X.MP~02", "dateupload": "1"},
+				map[string]any{"id": "6", "title": "X.MP~a", "dateupload": "1"},
+				map[string]any{"id": "7", "title": "X.MPx", "dateupload": "1"},
+				map[string]any{"id": "8", "title": "X", "dateupload": "1"},
+			}
+			if p == 2 {
+				photos = []any{
+					map[string]any{"id": "9", "title": "X.MP", "dateupload": "1"},
+					map[string]any{"id": "10", "title": "X.MP~2", "dateupload": "1"},
+				}
+			}
+			return ok(map[string]any{"photos": map[string]any{"page": p, "pages": 2, "photo": photos}})
+		},
+	})
+	taken := time.Date(2026, 9, 13, 16, 23, 29, 0, time.UTC)
+	orig, copies, err := c.FindByBase(context.Background(), "X.MP", taken)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(orig) != 2 || orig[0].ID != "1" || orig[1].ID != "9" || orig[0].Uploaded.Unix() != 1700000000 {
+		t.Errorf("originals %v", orig)
+	}
+	if len(copies) != 2 || len(copies[2]) != 2 || copies[2][0].ID != "2" || copies[2][1].ID != "10" ||
+		len(copies[10]) != 1 || copies[10][0].Title != "X.MP~10" {
+		t.Errorf("copies %v", copies)
+	}
+	if n := len(f.calls["flickr.photos.search"]); n != 2 {
+		t.Errorf("search calls %d", n)
+	}
+	q := f.calls["flickr.photos.search"][0]
+	if q.Get("min_taken_date") != "2026-09-12 04:23:29" || q.Get("max_taken_date") != "2026-09-15 04:23:29" {
+		t.Errorf("window %s..%s", q.Get("min_taken_date"), q.Get("max_taken_date"))
+	}
+}
+
+func TestFindByBaseAuthError(t *testing.T) {
+	c, _ := newFake(t, map[string]func(url.Values) any{
+		"flickr.photos.search": func(q url.Values) any {
+			return map[string]any{"stat": "fail", "code": 98, "message": "Invalid auth token"}
+		},
+	})
+	_, _, err := c.FindByBase(context.Background(), "X", time.Now())
+	var ae *APIError
+	if !errors.As(err, &ae) || ae.Code != 98 {
+		t.Fatalf("err %v", err)
 	}
 }
