@@ -1,0 +1,228 @@
+package flickr
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"strconv"
+	"time"
+)
+
+const (
+	mysqlTime  = "2006-01-02 15:04:05"
+	takenSlack = 36 * time.Hour
+	// errNoGeo: photos.geo.getLocation "photo has no location information".
+	errNoGeo = 2
+)
+
+// Privacy e' la visibilita' di una foto.
+type Privacy struct{ Public, Friend, Family bool }
+
+// Stats raccoglie le interazioni che rendono una foto "non sostituibile alla cieca".
+type Stats struct{ Views, Faves, Comments, Notes, People, Albums, Groups int }
+
+// Any dice se c'e' almeno una statistica non zero.
+func (s Stats) Any() bool {
+	return s.Views > 0 || s.Faves > 0 || s.Comments > 0 || s.Notes > 0 ||
+		s.People > 0 || s.Albums > 0 || s.Groups > 0
+}
+
+// Tag e' un tag con l'id che serve per rimuoverlo.
+type Tag struct {
+	ID, Raw    string
+	MachineTag bool
+}
+
+// Geo e' la posizione (stringhe, come restituite da Flickr).
+type Geo struct {
+	Lat, Lon string
+	Accuracy int
+}
+
+// Photo e' la vista minima di un risultato di ricerca.
+type Photo struct {
+	ID, Title string
+	Uploaded  time.Time
+}
+
+// Snapshot e' lo stato completo di una foto Flickr.
+type Snapshot struct {
+	ID, Title, Description string
+	Tags                   []Tag
+	Privacy                Privacy
+	Taken                  time.Time
+	TakenGranularity       string
+	Geo                    *Geo
+	People                 []string // nsid
+	Stats                  Stats
+	Uploaded, LastUpdate   time.Time
+	OriginalURL            string
+	OriginalFormat         string
+}
+
+// FindByTitle cerca le foto dell'utente scattate entro 36h da taken e ritorna
+// TUTTE quelle con titolo esattamente uguale (anche piu' d'una: il chiamante
+// non deve sceglierne una a caso).
+func (c *Client) FindByTitle(ctx context.Context, title string, taken time.Time) ([]Photo, error) {
+	var out []Photo
+	for page := 1; ; page++ {
+		res, err := c.call(ctx, "flickr.photos.search", map[string]string{
+			"user_id":        "me",
+			"min_taken_date": taken.Add(-takenSlack).Format(mysqlTime),
+			"max_taken_date": taken.Add(takenSlack).Format(mysqlTime),
+			"extras":         "date_upload",
+			"per_page":       strconv.Itoa(perPage),
+			"page":           strconv.Itoa(page),
+		}, false)
+		if err != nil {
+			return nil, c.permanent(ctx, err)
+		}
+		photos := obj(res["photos"])
+		raw, isList := photos["photo"].([]any)
+		if !isList {
+			return nil, errors.New("flickr: search response lacks photos.photo")
+		}
+		for _, it := range raw {
+			p := obj(it)
+			if asStr(p["title"]) != title {
+				continue
+			}
+			out = append(out, Photo{ID: asStr(p["id"]), Title: title, Uploaded: unixOrZero(p["dateupload"])})
+		}
+		if int64(page) >= asInt(photos["pages"]) {
+			return out, nil
+		}
+	}
+}
+
+// Snapshot legge lo stato completo di una foto (info, preferiti, album,
+// gruppi, persone, geo).
+func (c *Client) Snapshot(ctx context.Context, id string) (Snapshot, error) {
+	s, err := c.snapshot(ctx, id)
+	return s, c.permanent(ctx, err)
+}
+
+func (c *Client) snapshot(ctx context.Context, id string) (Snapshot, error) {
+	res, err := c.call(ctx, "flickr.photos.getInfo", map[string]string{"photo_id": id}, false)
+	if err != nil {
+		return Snapshot{}, err
+	}
+	info := obj(res["photo"])
+	if info == nil {
+		return Snapshot{}, errors.New("flickr: getInfo response lacks photo")
+	}
+	vis := obj(info["visibility"])
+	if vis == nil {
+		return Snapshot{}, fmt.Errorf("flickr: photo %s: visibility missing in getInfo", id)
+	}
+	dates := obj(info["dates"])
+	s := Snapshot{
+		ID:               id,
+		Title:            content(info["title"]),
+		Description:      content(info["description"]),
+		Privacy:          Privacy{asInt(vis["ispublic"]) == 1, asInt(vis["isfriend"]) == 1, asInt(vis["isfamily"]) == 1},
+		TakenGranularity: asStr(dates["takengranularity"]),
+		Uploaded:         unixOrZero(dates["posted"]),
+		LastUpdate:       unixOrZero(dates["lastupdate"]),
+		OriginalFormat:   asStr(info["originalformat"]),
+	}
+	if t, err := time.Parse(mysqlTime, asStr(dates["taken"])); err == nil {
+		s.Taken = t
+	}
+	tags, _ := obj(info["tags"])["tag"].([]any)
+	for _, it := range tags {
+		t := obj(it)
+		raw := asStr(t["raw"])
+		if raw == "" {
+			raw = asStr(t["_content"])
+		}
+		s.Tags = append(s.Tags, Tag{ID: asStr(t["id"]), Raw: raw, MachineTag: asInt(t["machine_tag"]) == 1})
+	}
+	notes, _ := obj(info["notes"])["note"].([]any)
+	s.Stats.Views = int(asInt(info["views"]))
+	s.Stats.Comments = int(asInt(content(info["comments"])))
+	s.Stats.Notes = len(notes)
+
+	fav, err := c.call(ctx, "flickr.photos.getFavorites", map[string]string{"photo_id": id, "per_page": "1"}, false)
+	if err != nil {
+		return Snapshot{}, err
+	}
+	s.Stats.Faves = int(asInt(obj(fav["photo"])["total"]))
+
+	ctxs, err := c.call(ctx, "flickr.photos.getAllContexts", map[string]string{"photo_id": id}, false)
+	if err != nil {
+		return Snapshot{}, err
+	}
+	sets, _ := ctxs["set"].([]any)
+	pools, _ := ctxs["pool"].([]any)
+	s.Stats.Albums, s.Stats.Groups = len(sets), len(pools)
+
+	ppl, err := c.call(ctx, "flickr.photos.people.getList", map[string]string{"photo_id": id}, false)
+	if err != nil {
+		return Snapshot{}, err
+	}
+	persons, _ := obj(ppl["people"])["person"].([]any)
+	for _, it := range persons {
+		if n := asStr(obj(it)["nsid"]); n != "" {
+			s.People = append(s.People, n)
+		}
+	}
+	s.Stats.People = len(s.People)
+	if s.Stats.People == 0 && asInt(obj(info["people"])["haspeople"]) == 1 {
+		s.Stats.People = 1 // flag set but list not visible to us: still counts
+	}
+
+	geo, err := c.call(ctx, "flickr.photos.geo.getLocation", map[string]string{"photo_id": id}, false)
+	var ae *APIError
+	switch {
+	case errors.As(err, &ae) && ae.Code == errNoGeo:
+		// nessun geo
+	case err != nil:
+		return Snapshot{}, err
+	default:
+		if loc := obj(obj(geo["photo"])["location"]); loc != nil {
+			s.Geo = &Geo{Lat: asStr(loc["latitude"]), Lon: asStr(loc["longitude"]), Accuracy: int(asInt(loc["accuracy"]))}
+		}
+	}
+	return s, nil
+}
+
+// DownloadOriginal scarica il file originale (label "Original" di getSizes).
+func (c *Client) DownloadOriginal(ctx context.Context, s Snapshot) ([]byte, error) {
+	b, err := c.downloadOriginal(ctx, s)
+	return b, c.permanent(ctx, err)
+}
+
+func (c *Client) downloadOriginal(ctx context.Context, s Snapshot) ([]byte, error) {
+	src := s.OriginalURL
+	if src == "" {
+		res, err := c.call(ctx, "flickr.photos.getSizes", map[string]string{"photo_id": s.ID}, false)
+		if err != nil {
+			return nil, err
+		}
+		sizes, _ := obj(res["sizes"])["size"].([]any)
+		for _, it := range sizes {
+			sz := obj(it)
+			if asStr(sz["label"]) == "Original" {
+				src = asStr(sz["source"])
+			}
+		}
+	}
+	if src == "" {
+		return nil, fmt.Errorf("photo %s: original size not available", s.ID)
+	}
+	return c.fetch(ctx, src)
+}
+
+// CheckPerms ritorna i permessi del token OAuth ("read", "write", "delete").
+func (c *Client) CheckPerms(ctx context.Context) (string, error) {
+	res, err := c.call(ctx, "flickr.auth.oauth.checkToken", nil, false)
+	if err != nil {
+		return "", err
+	}
+	perms := content(obj(res["oauth"])["perms"])
+	if perms == "" {
+		return "", errors.New("flickr: checkToken response lacks perms")
+	}
+	return perms, nil
+}
