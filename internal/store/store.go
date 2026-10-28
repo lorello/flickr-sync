@@ -15,6 +15,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"flickrsync/internal/decide"
@@ -121,15 +122,19 @@ func (s *Store) loadJSON(name string, v any) error {
 
 // ---- files.json ----
 
-func (s *Store) Files() map[string]local.FileState {
+// Files ritorna lo stato dei file; file mancante = mappa vuota, file
+// corrotto = errore.
+func (s *Store) Files() (map[string]local.FileState, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	m := map[string]local.FileState{}
-	_ = s.loadJSON("files.json", &m)
+	if err := s.loadJSON("files.json", &m); err != nil {
+		return nil, fmt.Errorf("files.json: %w", err)
+	}
 	if m == nil {
 		m = map[string]local.FileState{}
 	}
-	return m
+	return m, nil
 }
 
 func (s *Store) SaveFiles(m map[string]local.FileState) error {
@@ -140,26 +145,32 @@ func (s *Store) SaveFiles(m map[string]local.FileState) error {
 
 // ---- cases.json ----
 
-func (s *Store) loadCases() map[string]CaseRec {
+func (s *Store) loadCases() (map[string]CaseRec, error) {
 	m := map[string]CaseRec{}
-	_ = s.loadJSON("cases.json", &m)
+	if err := s.loadJSON("cases.json", &m); err != nil {
+		return nil, fmt.Errorf("cases.json: %w", err)
+	}
 	if m == nil {
 		m = map[string]CaseRec{}
 	}
-	return m
+	return m, nil
 }
 
 // Cases ritorna i casi ordinati per ID.
-func (s *Store) Cases() []CaseRec {
+// Un cases.json corrotto e' un errore (mai trattato come vuoto).
+func (s *Store) Cases() ([]CaseRec, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	m := s.loadCases()
+	m, err := s.loadCases()
+	if err != nil {
+		return nil, err
+	}
 	out := make([]CaseRec, 0, len(m))
 	for _, c := range m {
 		out = append(out, c)
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].ID < out[j].ID })
-	return out
+	return out, nil
 }
 
 // PutCase inserisce o sostituisce il caso con quell'ID.
@@ -169,37 +180,88 @@ func (s *Store) PutCase(c CaseRec) error {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	m := s.loadCases()
+	m, err := s.loadCases()
+	if err != nil {
+		return err // non sovrascrivere un file illeggibile
+	}
 	m[c.ID] = c
 	return s.saveJSON("cases.json", m)
 }
 
 // ---- actions.jsonl ----
 
-func (s *Store) readActions() (map[string]Action, error) {
-	out := map[string]Action{}
+// readActions legge il log. Un'ultima riga malformata (coda troncata da un
+// crash) e' ignorata e contata in corrupt; una riga malformata nel mezzo e'
+// un errore.
+func (s *Store) readActions() (out map[string]Action, corrupt int, err error) {
+	out = map[string]Action{}
 	f, err := os.Open(s.path("actions.jsonl"))
 	if errors.Is(err, os.ErrNotExist) {
-		return out, nil
+		return out, 0, nil
 	}
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 	defer f.Close()
 	sc := bufio.NewScanner(f)
 	sc.Buffer(make([]byte, 1<<20), 64<<20)
+	badLine := 0 // numero (1-based) della prima riga malformata
+	n := 0
 	for sc.Scan() {
 		line := bytes.TrimSpace(sc.Bytes())
 		if len(line) == 0 {
 			continue
 		}
+		n++
+		if badLine != 0 {
+			return nil, 0, fmt.Errorf("actions.jsonl: riga %d malformata nel mezzo del file", badLine)
+		}
 		var a Action
 		if err := json.Unmarshal(line, &a); err != nil {
-			return nil, fmt.Errorf("actions.jsonl: %w", err)
+			badLine = n
+			continue
 		}
 		out[a.ID] = a // l'ultima riga vince
 	}
-	return out, sc.Err()
+	if err := sc.Err(); err != nil {
+		return nil, 0, err
+	}
+	if badLine != 0 {
+		corrupt = 1
+	}
+	return out, corrupt, nil
+}
+
+// ActionsCorrupt dice quante righe di coda malformate (0 o 1) sono state
+// ignorate leggendo actions.jsonl.
+func (s *Store) ActionsCorrupt() (int, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	_, c, err := s.readActions()
+	return c, err
+}
+
+// ErrLocked: un'altra istanza detiene il lock della root.
+var ErrLocked = errors.New("store: un'altra istanza di flickr-sync e' in esecuzione")
+
+// Lock prende un flock esclusivo non bloccante su root/lock. Il CLI lo tiene
+// per l'intero comando; ritorna ErrLocked se gia' preso.
+func (s *Store) Lock() (func() error, error) {
+	f, err := os.OpenFile(s.path("lock"), os.O_CREATE|os.O_RDWR, filePerm)
+	if err != nil {
+		return nil, err
+	}
+	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+		f.Close()
+		if errors.Is(err, syscall.EWOULDBLOCK) {
+			return nil, ErrLocked
+		}
+		return nil, err
+	}
+	return func() error {
+		syscall.Flock(int(f.Fd()), syscall.LOCK_UN)
+		return f.Close()
+	}, nil
 }
 
 // AppendAction aggiunge una riga al log (O_APPEND, fsync).
@@ -213,9 +275,21 @@ func (s *Store) AppendAction(a Action) error {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	f, err := os.OpenFile(s.path("actions.jsonl"), os.O_APPEND|os.O_CREATE|os.O_WRONLY, filePerm)
+	f, err := os.OpenFile(s.path("actions.jsonl"), os.O_APPEND|os.O_CREATE|os.O_RDWR, filePerm)
 	if err != nil {
 		return err
+	}
+	// Coda troncata (senza '\n' finale, crash a meta' scrittura): il frammento
+	// non e' parsabile, quindi lo si scarta troncando all'ultimo '\n'. Scrivere
+	// solo '\n' lo trasformerebbe in una riga malformata "nel mezzo", che
+	// renderebbe illeggibile il log per sempre.
+	if st, err := f.Stat(); err == nil && st.Size() > 0 {
+		if data, err := os.ReadFile(s.path("actions.jsonl")); err == nil && data[len(data)-1] != '\n' {
+			if err := f.Truncate(int64(bytes.LastIndexByte(data, '\n') + 1)); err != nil {
+				f.Close()
+				return err
+			}
+		}
 	}
 	if _, err := f.Write(append(b, '\n')); err != nil {
 		f.Close()
@@ -232,7 +306,7 @@ func (s *Store) AppendAction(a Action) error {
 func (s *Store) Action(id string) (Action, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	m, err := s.readActions()
+	m, _, err := s.readActions()
 	if err != nil {
 		return Action{}, err
 	}
@@ -243,11 +317,13 @@ func (s *Store) Action(id string) (Action, error) {
 	return a, nil
 }
 
-// NextActionID: "a" + (max numero nel log + 1), almeno 4 cifre.
+// NextActionID non prende lock propri: il CLI tiene Lock() per tutto il
+// comando, quindi NextActionID+AppendAction non possono correre in parallelo.
+// "a" + (max numero nel log + 1), almeno 4 cifre.
 func (s *Store) NextActionID() (string, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	m, err := s.readActions()
+	m, _, err := s.readActions()
 	if err != nil {
 		return "", err
 	}

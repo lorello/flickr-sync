@@ -1,6 +1,7 @@
 package store
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -87,10 +88,11 @@ func TestStoreAtomicFiles(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got := s2.Files()["a.jpg"]; got.Size != 5 || !got.ModTime.Equal(m["a.jpg"].ModTime) {
+	files2, _ := s2.Files()
+	if got := files2["a.jpg"]; got.Size != 5 || !got.ModTime.Equal(m["a.jpg"].ModTime) {
 		t.Errorf("%+v", got)
 	}
-	if cs := s2.Cases(); len(cs) != 1 || cs[0].Status != "done" {
+	if cs, _ := s2.Cases(); len(cs) != 1 || cs[0].Status != "done" {
 		t.Errorf("%+v", cs)
 	}
 	if s2.NotifyCount() != 3 {
@@ -108,4 +110,74 @@ func TestStoreAtomicFiles(t *testing.T) {
 	if i, _ := os.Stat(d); i.Mode().Perm() != 0o700 {
 		t.Errorf("dir perm %v", i.Mode().Perm())
 	}
+}
+
+func TestCorruptCasesNotOverwritten(t *testing.T) {
+	s, d := open(t)
+	p := filepath.Join(d, "cases.json")
+	os.WriteFile(p, []byte("{corrupt"), 0o600)
+	if _, err := s.Cases(); err == nil {
+		t.Error("Cases: want error")
+	}
+	if err := s.PutCase(CaseRec{ID: "x", Base: "x"}); err == nil {
+		t.Error("PutCase: want error")
+	}
+	if b, _ := os.ReadFile(p); string(b) != "{corrupt" {
+		t.Errorf("overwritten: %q", b)
+	}
+	os.WriteFile(filepath.Join(d, "files.json"), []byte("{corrupt"), 0o600)
+	if _, err := s.Files(); err == nil {
+		t.Error("Files: want error")
+	}
+	s2, _ := open(t)
+	if m, err := s2.Files(); err != nil || len(m) != 0 {
+		t.Errorf("missing files.json: %v %v", m, err)
+	}
+}
+
+func TestActionsTornTail(t *testing.T) {
+	s, d := open(t)
+	p := filepath.Join(d, "actions.jsonl")
+	good := `{"ID":"a0001","Status":"done"}` + "\n"
+	os.WriteFile(p, []byte(good+`{"ID":"a0002","Sta`), 0o600)
+	if a, err := s.Action("a0001"); err != nil || a.Status != "done" {
+		t.Fatalf("%+v %v", a, err)
+	}
+	if id, err := s.NextActionID(); err != nil || id != "a0002" {
+		t.Fatalf("%q %v", id, err)
+	}
+	if n, err := s.ActionsCorrupt(); err != nil || n != 1 {
+		t.Errorf("corrupt %d %v", n, err)
+	}
+	if err := s.AppendAction(Action{ID: "a0002", Status: "running"}); err != nil {
+		t.Fatal(err)
+	}
+	if a, err := s.Action("a0002"); err != nil || a.Status != "running" {
+		t.Fatalf("after append: %+v %v", a, err)
+	}
+	// malformed line in the middle is an error
+	os.WriteFile(p, []byte("garbage\n"+good), 0o600)
+	if _, err := s.Action("a0001"); err == nil {
+		t.Error("mid-file corruption must error")
+	}
+}
+
+func TestLock(t *testing.T) {
+	s, d := open(t)
+	unlock, err := s.Lock()
+	if err != nil {
+		t.Fatal(err)
+	}
+	s2, _ := Open(d)
+	if _, err := s2.Lock(); !errors.Is(err, ErrLocked) {
+		t.Fatalf("want ErrLocked, got %v", err)
+	}
+	if err := unlock(); err != nil {
+		t.Fatal(err)
+	}
+	u2, err := s2.Lock()
+	if err != nil {
+		t.Fatal(err)
+	}
+	u2()
 }

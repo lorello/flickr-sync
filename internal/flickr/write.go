@@ -13,7 +13,10 @@ import (
 	"time"
 )
 
-const replacePath = "/services/replace/"
+const (
+	replacePath   = "/services/replace/"
+	uploadTimeout = 5 * time.Minute
+)
 
 func b01(b bool) string {
 	if b {
@@ -28,7 +31,16 @@ func b01(b bool) string {
 // "photo" e' esclusa. I parametri oauth_* viaggiano come campi del form (non
 // nell'header Authorization). Nessun retry: un replace non va ripetuto alla
 // cieca. Risposta XML <rsp stat="ok"> oppure <rsp stat="fail"><err .../>.
+// Timeout di upload 5 minuti (separato dai 30s del client REST). ATTENZIONE:
+// un timeout o un errore di rete NON significa che la foto non sia stata
+// sostituita; il chiamante deve rileggere lo stato prima di riprovare.
 func (c *Client) Replace(ctx context.Context, id string, jpeg []byte) error {
+	return c.permanent(ctx, c.replace(ctx, id, jpeg))
+}
+
+func (c *Client) replace(ctx context.Context, id string, jpeg []byte) error {
+	ctx, cancel := context.WithTimeout(ctx, uploadTimeout)
+	defer cancel()
 	fields := map[string]string{
 		"oauth_nonce":            nonce(32),
 		"oauth_timestamp":        strconv.FormatInt(time.Now().Unix(), 10),
@@ -76,6 +88,9 @@ func (c *Client) Replace(ctx context.Context, id string, jpeg []byte) error {
 	if err != nil {
 		return err
 	}
+	if resp.StatusCode < 200 || resp.StatusCode > 299 {
+		return fmt.Errorf("replace: http %d", resp.StatusCode)
+	}
 	var rsp struct {
 		Stat string `xml:"stat,attr"`
 		Err  struct {
@@ -97,7 +112,8 @@ func (c *Client) write(ctx context.Context, method string, params map[string]str
 	return c.permanent(ctx, err)
 }
 
-// SetPerms imposta la visibilita'. v1: perm_comment=3 (tutti) e
+// SetPerms imposta la visibilita' e FORZA perm_comment=3 e perm_addmeta=2
+// (non rilegge i valori correnti). v1: perm_comment=3 (tutti) e
 // perm_addmeta=2 (contatti) sono obbligatori per l'API e sono
 // passati fissi, senza rileggere i valori correnti.
 func (c *Client) SetPerms(ctx context.Context, id string, p Privacy) error {
@@ -124,6 +140,8 @@ func (c *Client) RemoveTag(ctx context.Context, tagID string) error {
 	return c.write(ctx, "flickr.photos.removeTag", map[string]string{"tag_id": tagID})
 }
 
+// SetDates: taken e' l'ora "a muro" cosi' come la restituisce Snapshot;
+// non convertire fusi orari.
 func (c *Client) SetDates(ctx context.Context, id string, taken time.Time, granularity string) error {
 	return c.write(ctx, "flickr.photos.setDates", map[string]string{
 		"photo_id": id, "date_taken": taken.Format(mysqlTime), "date_taken_granularity": granularity,
@@ -148,6 +166,8 @@ func (c *Client) RemovePerson(ctx context.Context, id, nsid string) error {
 	return c.write(ctx, "flickr.photos.people.delete", map[string]string{"photo_id": id, "user_id": nsid})
 }
 
+// Delete cancella DEFINITIVAMENTE la foto. Richiede un token con permesso
+// `delete` (quello attuale e' `write`: Flickr risponde con codice 99).
 func (c *Client) Delete(ctx context.Context, id string) error {
 	return c.write(ctx, "flickr.photos.delete", map[string]string{"photo_id": id})
 }

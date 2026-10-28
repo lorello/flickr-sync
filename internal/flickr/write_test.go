@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"strings"
 	"testing"
 	"time"
 )
@@ -39,14 +40,28 @@ func TestReplaceMultipart(t *testing.T) {
 				t.Errorf("%s %s", r.Method, r.URL.Path)
 			}
 			if err := r.ParseMultipartForm(1 << 20); err != nil {
-				t.Fatal(err)
+				t.Error(err)
+				return
 			}
 			if r.FormValue("photo_id") != "42" || r.FormValue("async") != "0" || r.FormValue("oauth_signature") == "" {
 				t.Errorf("form %v", r.MultipartForm.Value)
 			}
 			f, _, err := r.FormFile("photo")
 			if err != nil {
-				t.Fatal(err)
+				t.Error(err)
+				return
+			}
+			sp := map[string]string{}
+			for k, v := range r.MultipartForm.Value {
+				if k != "oauth_signature" {
+					sp[k] = v[0]
+				}
+			}
+			if want := sign("POST", "http://"+r.Host+"/services/replace/", sp, "s", "ts"); r.FormValue("oauth_signature") != want {
+				t.Errorf("signature %q want %q", r.FormValue("oauth_signature"), want)
+			}
+			if _, ok := sp["photo"]; ok {
+				t.Error("file part signed")
 			}
 			b, _ := io.ReadAll(f)
 			if string(b) != "JPEGDATA" {
@@ -126,4 +141,16 @@ func TestWriteParams(t *testing.T) {
 	chk(5, "flickr.photos.geo.setLocation", "lat", "45.1", "lon", "9.2", "accuracy", "16")
 	chk(6, "flickr.photos.people.add", "user_id", "n@N1")
 	chk(7, "flickr.photos.delete", "photo_id", "1")
+}
+
+func TestReplaceHTTPStatusError(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Error(w, "boom", 502)
+	}))
+	defer srv.Close()
+	c := New(Config{UploadBaseURL: srv.URL})
+	err := c.Replace(context.Background(), "1", []byte("x"))
+	if err == nil || !strings.Contains(err.Error(), "502") {
+		t.Fatalf("%v", err)
+	}
 }
