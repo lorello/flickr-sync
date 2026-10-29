@@ -232,6 +232,18 @@ func ManualDecision(live decide.Case, choice string) (decide.Decision, error) {
 		nums = append(nums, n)
 	}
 	sort.Ints(nums)
+	var copyIDs []string // dalla piu' alta
+	for i := len(nums) - 1; i >= 0; i-- {
+		copyIDs = append(copyIDs, copies[nums[i]].ID)
+	}
+	copyLabel := ""
+	if len(nums) > 0 {
+		copyLabel = fmt.Sprintf("~%d", nums[len(nums)-1])
+	}
+	if o, cp, ok := decide.SplitDup(live); ok {
+		// stesso titolo risolto via md5: la foto uguale al file locale e' la copia
+		origs, copyIDs, copyLabel = []flickr.Snapshot{o}, []string{cp.ID}, "con lo stesso titolo "+cp.ID
+	}
 	switch len(origs) {
 	case 0:
 		return decide.Decision{}, errors.New("nessun originale su Flickr: niente da decidere")
@@ -240,10 +252,6 @@ func ManualDecision(live decide.Case, choice string) (decide.Decision, error) {
 		return decide.Decision{}, fmt.Errorf("titolo ambiguo: %d originali con lo stesso titolo, risolvere a mano su Flickr", len(origs))
 	}
 	orig := origs[0]
-	var copyIDs []string // dalla piu' alta
-	for i := len(nums) - 1; i >= 0; i-- {
-		copyIDs = append(copyIDs, copies[nums[i]].ID)
-	}
 
 	switch choice {
 	case "keep-copy":
@@ -251,7 +259,7 @@ func ManualDecision(live decide.Case, choice string) (decide.Decision, error) {
 			return decide.Decision{}, errors.New("nessuna copia su Flickr da tenere")
 		}
 		return decide.Decision{Kind: decide.KeepCopyTrashOriginal, Row: row,
-			Reason: fmt.Sprintf("decisione manuale: si tiene la copia ~%d", nums[len(nums)-1]),
+			Reason: "decisione manuale: si tiene la copia " + copyLabel,
 			Keep:   copyIDs[:1], Trash: append([]string{orig.ID}, copyIDs[1:]...), CopyMetaFrom: orig.ID}, nil
 	case "replace-original":
 		if live.Event.File.Path == "" {
@@ -569,22 +577,10 @@ func (r *run) keepCopy(caseBase string, d decide.Decision) error {
 		}
 	}
 
-	// Album non automatici dell'originale (decisione utente 2026-10-29): quelli
-	// automatici li riempie gia' l'app per la copia caricata.
-	inAlbum := map[string]bool{}
-	for _, a := range cp.Albums {
-		inAlbum[a.ID] = true
-	}
-	for _, a := range orig.Albums {
-		if inAlbum[a.ID] || F.IsAutoAlbum(a.Title) {
-			continue
-		}
-		inAlbum[a.ID] = true
-		a := a
-		if err := r.step("add_to_album", cp.ID, nil, albumVal{AlbumID: a.ID, Title: a.Title},
-			func() error { return F.AddToAlbum(ctx, a.ID, cp.ID) }); err != nil {
-			return err
-		}
+	// Album non automatici dell'originale e delle copie inferiori da cestinare
+	// (decisione utente 2026-10-29): quelli automatici li riempie gia' l'app.
+	if err := r.copyAlbums(cp, d.Trash); err != nil {
+		return err
 	}
 
 	if cp.Privacy != orig.Privacy {
@@ -597,6 +593,31 @@ func (r *run) keepCopy(caseBase string, d decide.Decision) error {
 	for _, id := range d.Trash {
 		if err := r.trash(id); err != nil {
 			return err
+		}
+	}
+	return nil
+}
+
+// copyAlbums aggiunge a keep gli album non automatici delle foto fromIDs
+// (quelle da cestinare): gli album non sono statistiche, si copiano sulla
+// foto che resta. Snapshot da r.snaps (letti da refresh).
+func (r *run) copyAlbums(keep flickr.Snapshot, fromIDs []string) error {
+	ctx, F := r.ctx, r.e.F
+	inAlbum := map[string]bool{}
+	for _, a := range keep.Albums {
+		inAlbum[a.ID] = true
+	}
+	for _, id := range fromIDs {
+		for _, a := range r.snaps[id].Albums {
+			if inAlbum[a.ID] || F.IsAutoAlbum(a.Title) {
+				continue
+			}
+			inAlbum[a.ID] = true
+			a := a
+			if err := r.step("add_to_album", keep.ID, nil, albumVal{AlbumID: a.ID, Title: a.Title},
+				func() error { return F.AddToAlbum(ctx, a.ID, keep.ID) }); err != nil {
+				return err
+			}
 		}
 	}
 	return nil
@@ -646,6 +667,13 @@ func (r *run) replaceTrashCopy(caseBase string, live decide.Case, d decide.Decis
 		return &askErr{fmt.Sprintf("il file locale %s non corrisponde alla copia su Flickr %q", live.Event.File.Name.Title, top.Title)}
 	}
 	if err := r.replace(d.ReplaceTarget, live.Event.File.Path); err != nil {
+		return err
+	}
+	keep, err := r.e.F.Snapshot(r.ctx, d.ReplaceTarget)
+	if err != nil {
+		return fmt.Errorf("rilettura %s prima degli album: %w", d.ReplaceTarget, err)
+	}
+	if err := r.copyAlbums(keep, d.Trash); err != nil {
 		return err
 	}
 	for _, id := range d.Trash {
@@ -1158,6 +1186,11 @@ func eligible(s flickr.Snapshot, cutoff time.Time) (reason string, old bool) {
 	}
 	if s.Stats.Any() {
 		return "statistiche non zero", true
+	}
+	if s.Stats.Albums > 0 {
+		// gli album non sono statistiche, ma cancellarla la toglierebbe
+		// dall'album (non automatico)
+		return "ancora in un album", true
 	}
 	return "", true
 }

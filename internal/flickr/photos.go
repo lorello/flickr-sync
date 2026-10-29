@@ -20,15 +20,16 @@ const (
 type Privacy struct{ Public, Friend, Family bool }
 
 // Stats raccoglie le interazioni che rendono una foto "non sostituibile alla cieca".
-// Albums conta solo gli album NON automatici; People e' solo informativo.
+// Albums conta solo gli album NON automatici; People e Albums sono solo
+// informativi (non entrano in Any).
 type Stats struct{ Views, Faves, Comments, Notes, People, Albums, Groups int }
 
-// Any dice se c'e' almeno una statistica non zero. Persone e album di
-// caricamento automatico non contano: li imposta il proprietario o l'app
-// (decisione utente 2026-10-29).
+// Any dice se c'e' almeno una statistica non zero. Persone e album (anche non
+// automatici) non contano: li imposta il proprietario o l'app, e gli album si
+// copiano sulla foto che resta (decisioni utente 2026-10-29). Purge rifiuta
+// comunque una foto ancora in un album non automatico.
 func (s Stats) Any() bool {
-	return s.Views > 0 || s.Faves > 0 || s.Comments > 0 || s.Notes > 0 ||
-		s.Albums > 0 || s.Groups > 0
+	return s.Views > 0 || s.Faves > 0 || s.Comments > 0 || s.Notes > 0 || s.Groups > 0
 }
 
 // Album e' un album (photoset) che contiene la foto.

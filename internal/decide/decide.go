@@ -3,6 +3,7 @@
 package decide
 
 import (
+	"fmt"
 	"sort"
 	"strings"
 	"time"
@@ -35,6 +36,17 @@ type Case struct {
 	Copies         map[int][]flickr.Snapshot // per numero ~N
 	LocalCopyMTime time.Time
 	Now            time.Time
+
+	// Stesso titolo: Google Foto "Salva" (modifica sul posto) fa ricaricare
+	// all'app Flickr il file modificato come foto NUOVA con lo stesso titolo.
+	// DupCopyID e' la foto fra Originals il cui file originale ha lo stesso
+	// md5 del file locale originale (nome senza ~N): il CLI lo calcola (vedi
+	// DupCandidates), Decide resta puro. Con esattamente 2 originali non
+	// cestinati, nessuna copia ~N su Flickr ed evento sul file originale,
+	// DupCopyID e' la "copia" e l'altra foto l'"originale" (righe 1-4).
+	// DupCheck: esito leggibile del confronto md5, citato nel motivo "ask".
+	DupCopyID string `json:",omitempty"`
+	DupCheck  string `json:",omitempty"`
 }
 
 type Decision struct {
@@ -55,7 +67,16 @@ func Decide(c Case) Decision {
 	}
 	c = dropTrashed(c)
 	if len(c.Originals) > 1 {
-		return ask(0, "titolo ambiguo: piu' foto originali con lo stesso titolo")
+		if o, cp, ok := splitDup(c); ok {
+			d := table(o, cp, nil)
+			d.Reason = "stesso titolo, copia modificata riconosciuta via md5: " + d.Reason
+			return d
+		}
+		why := "titolo ambiguo: piu' foto originali con lo stesso titolo"
+		if c.DupCheck != "" {
+			why += " (" + c.DupCheck + ")"
+		}
+		return ask(0, why)
 	}
 	for _, s := range c.Copies {
 		if len(s) > 1 {
@@ -115,6 +136,12 @@ func Decide(c Case) Decision {
 		lowerTrash = append(lowerTrash, l.ID)
 	}
 
+	return table(orig, top, lowerTrash)
+}
+
+// table applica le righe 1-4 a originale e copia (lowerTrash: copie ~N
+// inferiori da cestinare insieme).
+func table(orig, top flickr.Snapshot, lowerTrash []string) Decision {
 	row := 3
 	if !orig.Stats.Any() {
 		row = 1
@@ -143,6 +170,54 @@ func Decide(c Case) Decision {
 	default:
 		return ask(4, "originale e copia hanno entrambi statistiche: serve una decisione")
 	}
+}
+
+// DupCandidates: le foto (originali non cestinate) da confrontare via md5 col
+// file locale originale per risolvere un titolo doppio. nil se non serve
+// (0-1 originali) o se il confronto non si fa; in quel caso note spiega perche'
+// (va in Case.DupCheck). Limite di costo: solo con esattamente 2 candidati,
+// nessuna copia ~N su Flickr ed evento sul file originale (non una ~N).
+func DupCandidates(c Case) (cands []flickr.Snapshot, note string) {
+	c = dropTrashed(c)
+	switch {
+	case len(c.Originals) < 2:
+		return nil, ""
+	case len(c.Originals) > 2:
+		return nil, fmt.Sprintf("md5 non confrontato: %d foto con lo stesso titolo", len(c.Originals))
+	case hasCopies(c):
+		return nil, "md5 non confrontato: ci sono anche copie ~N su Flickr"
+	case c.Event.File.Name.Copy != 0:
+		return nil, "md5 non confrontato: il file locale e' una copia ~N"
+	}
+	return c.Originals, ""
+}
+
+// splitDup separa originale e copia di un titolo doppio usando DupCopyID.
+func splitDup(c Case) (orig, cp flickr.Snapshot, ok bool) {
+	cands, _ := DupCandidates(c)
+	if len(cands) != 2 || c.DupCopyID == "" {
+		return orig, cp, false
+	}
+	switch c.DupCopyID {
+	case cands[0].ID:
+		return cands[1], cands[0], true
+	case cands[1].ID:
+		return cands[0], cands[1], true
+	}
+	return orig, cp, false
+}
+
+// SplitDup e' splitDup per chi decide a mano (execute.ManualDecision): le
+// foto cestinate sono escluse.
+func SplitDup(c Case) (orig, cp flickr.Snapshot, ok bool) { return splitDup(c) }
+
+func hasCopies(c Case) bool {
+	for _, ss := range c.Copies {
+		if len(ss) > 0 {
+			return true
+		}
+	}
+	return false
 }
 
 func isTrashed(s flickr.Snapshot) bool {

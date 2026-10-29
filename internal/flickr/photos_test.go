@@ -327,8 +327,9 @@ func TestStatsIgnoresPeople(t *testing.T) {
 	if (Stats{People: 3}).Any() {
 		t.Error("people must not count as statistics")
 	}
-	if !(Stats{Albums: 1}).Any() {
-		t.Error("non-auto album must count")
+	// decisione utente 2026-10-29 (palestra): gli album si copiano, non contano
+	if (Stats{Albums: 1}).Any() {
+		t.Error("albums must not count as statistics")
 	}
 }
 
@@ -360,7 +361,7 @@ func TestSnapshotAlbumsAutoNotCounted(t *testing.T) {
 	}
 	ctxSets(h, map[string]any{"id": "a1", "title": "Auto Upload"}, map[string]any{"id": "s2", "title": "Sardegna"})
 	s, _ = c.Snapshot(context.Background(), "9")
-	if len(s.Albums) != 2 || s.Albums[1] != (Album{ID: "s2", Title: "Sardegna"}) || s.Stats.Albums != 1 || !s.Stats.Any() {
+	if len(s.Albums) != 2 || s.Albums[1] != (Album{ID: "s2", Title: "Sardegna"}) || s.Stats.Albums != 1 || s.Stats.Any() {
 		t.Fatalf("%+v", s)
 	}
 }

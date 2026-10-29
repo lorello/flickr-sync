@@ -2,6 +2,7 @@ package decide
 
 import (
 	"reflect"
+	"strings"
 	"testing"
 	"time"
 
@@ -252,6 +253,93 @@ func TestDecidePeopleAndAutoAlbumAreNotStats(t *testing.T) {
 	c := Case{Event: copyEv(), Now: now,
 		Originals: []flickr.Snapshot{snap("o", st)},
 		Copies:    map[int][]flickr.Snapshot{2: {snap("c", st)}}}
+	if d := Decide(c); d.Kind != KeepCopyTrashOriginal || d.Row != 1 {
+		t.Fatalf("got %+v", d)
+	}
+}
+
+// Stesso titolo (modifica "Salva" in Google Foto ricaricata come foto nuova):
+// DupCopyID, calcolato dal CLI via md5, dice quale foto e' la copia.
+func dupCase(oStats, cStats flickr.Stats, dupID string) Case {
+	o, c := snap("old", oStats), snap("new", cStats)
+	return Case{Event: local.Event{Kind: local.Rewritten}, Now: now,
+		Originals: []flickr.Snapshot{o, c}, DupCopyID: dupID}
+}
+
+func TestDecideSameTitleDupBothZero(t *testing.T) {
+	d := Decide(dupCase(flickr.Stats{}, flickr.Stats{}, "new"))
+	if d.Kind != KeepCopyTrashOriginal || d.Row != 1 || !reflect.DeepEqual(d.Keep, []string{"new"}) ||
+		!reflect.DeepEqual(d.Trash, []string{"old"}) || d.CopyMetaFrom != "old" {
+		t.Fatalf("got %+v", d)
+	}
+}
+
+func TestDecideSameTitleDupOriginalWithStats(t *testing.T) {
+	d := Decide(dupCase(flickr.Stats{Views: 3}, flickr.Stats{}, "new"))
+	if d.Kind != ReplaceOriginalTrashCopy || d.Row != 3 || d.ReplaceTarget != "old" ||
+		!reflect.DeepEqual(d.Keep, []string{"old"}) || !reflect.DeepEqual(d.Trash, []string{"new"}) {
+		t.Fatalf("got %+v", d)
+	}
+}
+
+func TestDecideSameTitleDupBothStatsAsk(t *testing.T) {
+	d := Decide(dupCase(flickr.Stats{Views: 3}, flickr.Stats{Faves: 1}, "new"))
+	if d.Kind != Ask || d.Row != 4 {
+		t.Fatalf("got %+v", d)
+	}
+}
+
+func TestDecideSameTitleDupNoMatchAsk(t *testing.T) {
+	c := dupCase(flickr.Stats{}, flickr.Stats{}, "")
+	c.DupCheck = "md5: nessuna foto uguale al file locale"
+	d := Decide(c)
+	if d.Kind != Ask || !strings.Contains(d.Reason, "titolo ambiguo") || !strings.Contains(d.Reason, "md5: nessuna") {
+		t.Fatalf("got %+v", d)
+	}
+	// DupCopyID estraneo: ambiguo
+	if d := Decide(dupCase(flickr.Stats{}, flickr.Stats{}, "zzz")); d.Kind != Ask {
+		t.Fatalf("id estraneo: %+v", d)
+	}
+	// 3 candidati: ambiguo anche con DupCopyID
+	c = dupCase(flickr.Stats{}, flickr.Stats{}, "new")
+	c.Originals = append(c.Originals, snap("third", flickr.Stats{}))
+	if d := Decide(c); d.Kind != Ask {
+		t.Fatalf("3 candidati: %+v", d)
+	}
+	// copie ~N su Flickr: ambiguo
+	c = dupCase(flickr.Stats{}, flickr.Stats{}, "new")
+	c.Copies = map[int][]flickr.Snapshot{2: {snap("c2", flickr.Stats{})}}
+	if d := Decide(c); d.Kind != Ask {
+		t.Fatalf("con copie ~N: %+v", d)
+	}
+}
+
+func TestDupCandidates(t *testing.T) {
+	c := dupCase(flickr.Stats{}, flickr.Stats{}, "")
+	if got, note := DupCandidates(c); len(got) != 2 || note != "" {
+		t.Fatalf("2 originali: %v %q", got, note)
+	}
+	c.Originals = c.Originals[:1]
+	if got, note := DupCandidates(c); got != nil || note != "" {
+		t.Fatalf("1 originale: %v %q", got, note)
+	}
+	c = dupCase(flickr.Stats{}, flickr.Stats{}, "")
+	c.Originals = append(c.Originals, snap("third", flickr.Stats{}))
+	if got, note := DupCandidates(c); got != nil || note == "" {
+		t.Fatalf("3 originali: %v %q", got, note)
+	}
+	c = dupCase(flickr.Stats{}, flickr.Stats{}, "")
+	c.Event = local.Event{Kind: local.CopyAppeared, File: local.File{Name: local.Name{Copy: 2}}}
+	if got, note := DupCandidates(c); got != nil || note == "" {
+		t.Fatalf("evento ~N: %v %q", got, note)
+	}
+}
+
+// Decisione utente 2026-10-29 (palestra): gli album non contano, si copiano.
+func TestDecideAlbumIsNotStats(t *testing.T) {
+	c := Case{Event: copyEv(), Now: now,
+		Originals: []flickr.Snapshot{snap("o", flickr.Stats{Albums: 2})},
+		Copies:    map[int][]flickr.Snapshot{2: {snap("c", flickr.Stats{})}}}
 	if d := Decide(c); d.Kind != KeepCopyTrashOriginal || d.Row != 1 {
 		t.Fatalf("got %+v", d)
 	}
