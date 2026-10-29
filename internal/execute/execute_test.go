@@ -53,8 +53,12 @@ func newFake() *fake {
 func cloneSnap(s flickr.Snapshot) flickr.Snapshot {
 	s.Tags = append([]flickr.Tag(nil), s.Tags...)
 	s.People = append([]string(nil), s.People...)
+	s.Albums = append([]flickr.Album(nil), s.Albums...)
 	if len(s.Tags) == 0 {
 		s.Tags = nil
+	}
+	if len(s.Albums) == 0 {
+		s.Albums = nil
 	}
 	if len(s.People) == 0 {
 		s.People = nil
@@ -307,6 +311,37 @@ func (f *fake) RemovePerson(_ context.Context, id, nsid string) error {
 		}
 	}
 	return errors.New("person not found")
+}
+
+func (f *fake) IsAutoAlbum(title string) bool { return title == "Auto caricamento" }
+
+func (f *fake) AddToAlbum(_ context.Context, albumID, id string) error {
+	if err := f.rec("AddToAlbum", albumID, id); err != nil {
+		return err
+	}
+	p, err := f.get(id)
+	if err != nil {
+		return err
+	}
+	p.Albums = append(p.Albums, flickr.Album{ID: albumID, Title: "t-" + albumID})
+	return nil
+}
+
+func (f *fake) RemoveFromAlbum(_ context.Context, albumID, id string) error {
+	if err := f.rec("RemoveFromAlbum", albumID, id); err != nil {
+		return err
+	}
+	p, err := f.get(id)
+	if err != nil {
+		return err
+	}
+	for i, a := range p.Albums {
+		if a.ID == albumID {
+			p.Albums = append(p.Albums[:i:i], p.Albums[i+1:]...)
+			return nil
+		}
+	}
+	return errors.New("photo not in album")
 }
 
 func (f *fake) Delete(_ context.Context, id string) error {
@@ -930,5 +965,68 @@ func TestPurgeReportsAlreadyDeleted(t *testing.T) {
 	var sk *SkippedError
 	if len(ids) != 0 || !errors.As(err, &sk) || len(sk.Skips) != 1 || sk.Skips[0].Reason != "già cancellata" {
 		t.Fatalf("ids %v err %v", ids, err)
+	}
+}
+
+func albumFixture(v *env) {
+	v.keepCopyFixture()
+	o := v.f.photos["o"]
+	o.Albums = []flickr.Album{{ID: "auto1", Title: "Auto caricamento"}, {ID: "s2", Title: "Sardegna"}, {ID: "s3", Title: "Mare"}}
+	// Stats stay zero so decide still picks keep-copy; "s3" is already on the copy.
+	v.f.photos["c"].Albums = []flickr.Album{{ID: "s3", Title: "Mare"}}
+}
+
+func TestExecuteKeepCopyAddsNonAutoAlbums(t *testing.T) {
+	v := setup(t)
+	albumFixture(v)
+	live := v.copyCase("o", "c")
+	a, err := v.e.Execute(context.Background(), caseFor(live), live)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := v.f.photos["c"].Albums; len(got) != 2 || got[1].ID != "s2" {
+		t.Fatalf("copy albums %+v", got)
+	}
+	w := strings.Join(v.f.writes(), "|")
+	if strings.Contains(w, "AddToAlbum auto1") || strings.Contains(w, "AddToAlbum s3") || !strings.Contains(w, "AddToAlbum s2c") {
+		t.Fatalf("writes %s", w)
+	}
+	if strings.Index(w, "AddPerson") > strings.Index(w, "AddToAlbum") || strings.Index(w, "AddToAlbum") > strings.Index(w, "SetPerms c") {
+		t.Fatalf("order %s", w)
+	}
+	var found bool
+	for _, st := range a.Steps {
+		if st.Op == "add_to_album" {
+			found = true
+			if string(st.After) != `{"album_id":"s2","title":"Sardegna"}` {
+				t.Fatalf("after %s", st.After)
+			}
+		}
+	}
+	if !found {
+		t.Fatal("no add_to_album step")
+	}
+	if _, err := v.e.Undo(context.Background(), a.ID); err != nil {
+		t.Fatal(err)
+	}
+	if got := v.f.photos["c"].Albums; len(got) != 1 || got[0].ID != "s3" {
+		t.Fatalf("after undo %+v", got)
+	}
+}
+
+func TestUndoAddToAlbumIdempotent(t *testing.T) {
+	v := setup(t)
+	albumFixture(v)
+	live := v.copyCase("o", "c")
+	a, err := v.e.Execute(context.Background(), caseFor(live), live)
+	if err != nil {
+		t.Fatal(err)
+	}
+	v.f.photos["c"].Albums = []flickr.Album{{ID: "s3", Title: "Mare"}} // removed by hand
+	if _, err := v.e.Undo(context.Background(), a.ID); err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(strings.Join(v.f.writes(), "|"), "RemoveFromAlbum") {
+		t.Fatalf("must not remove: %v", v.f.writes())
 	}
 }

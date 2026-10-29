@@ -464,9 +464,13 @@ func (a *app) cmdShow(_ context.Context, args []string) error {
 			geo = "sì"
 		}
 		st := s.Stats
-		a.out("%s  %s  %q  %s  viste=%d preferiti=%d commenti=%d note=%d persone=%d album=%d gruppi=%d  geo=%s  tag=%s  %s",
+		albums := fmt.Sprint(st.Albums)
+		if auto := len(s.Albums) - st.Albums; auto > 0 {
+			albums += " (+auto)"
+		}
+		a.out("%s  %s  %q  %s  viste=%d preferiti=%d commenti=%d note=%d persone=%d album=%s gruppi=%d  geo=%s  tag=%s  %s",
 			label, s.ID, s.Title, privacyStr(s.Privacy), st.Views, st.Faves, st.Comments, st.Notes, st.People,
-			st.Albums, st.Groups, geo, strings.Join(tags, ","), report.PhotoURL(s.ID))
+			albums, st.Groups, geo, strings.Join(tags, ","), report.PhotoURL(s.ID))
 	}
 	if len(c.Live.Originals) == 0 {
 		a.out("orig  nessuna foto su Flickr")

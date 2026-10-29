@@ -37,10 +37,19 @@ type Flickr interface {
 	RemoveGeo(ctx context.Context, id string) error
 	AddPerson(ctx context.Context, id, nsid string) error
 	RemovePerson(ctx context.Context, id, nsid string) error
+	IsAutoAlbum(title string) bool
+	AddToAlbum(ctx context.Context, albumID, photoID string) error
+	RemoveFromAlbum(ctx context.Context, albumID, photoID string) error
 	Delete(ctx context.Context, id string) error
 }
 
 var _ Flickr = (*flickr.Client)(nil)
+
+// albumVal e' il valore Before/After del passo add_to_album.
+type albumVal struct {
+	AlbumID string `json:"album_id"`
+	Title   string `json:"title"`
+}
 
 // Reporter riceve le azioni concluse (done, partial, undone, undo_partial).
 type Reporter interface {
@@ -560,6 +569,24 @@ func (r *run) keepCopy(caseBase string, d decide.Decision) error {
 		}
 	}
 
+	// Album non automatici dell'originale (decisione utente 2026-10-29): quelli
+	// automatici li riempie gia' l'app per la copia caricata.
+	inAlbum := map[string]bool{}
+	for _, a := range cp.Albums {
+		inAlbum[a.ID] = true
+	}
+	for _, a := range orig.Albums {
+		if inAlbum[a.ID] || F.IsAutoAlbum(a.Title) {
+			continue
+		}
+		inAlbum[a.ID] = true
+		a := a
+		if err := r.step("add_to_album", cp.ID, nil, albumVal{AlbumID: a.ID, Title: a.Title},
+			func() error { return F.AddToAlbum(ctx, a.ID, cp.ID) }); err != nil {
+			return err
+		}
+	}
+
 	if cp.Privacy != orig.Privacy {
 		if err := r.step("set_perms", cp.ID, permsOf(cp), orig.Privacy,
 			func() error { return F.SetPerms(ctx, cp.ID, orig.Privacy, cp.PermComment, cp.PermAddMeta) }); err != nil {
@@ -980,6 +1007,21 @@ func (e *Executor) inverse(ctx context.Context, st store.Step) error {
 		for _, p := range s.People {
 			if p == nsid {
 				return F.RemovePerson(ctx, id, nsid)
+			}
+		}
+		return nil
+	case "add_to_album":
+		var a albumVal
+		if err := json.Unmarshal(st.After, &a); err != nil {
+			return err
+		}
+		s, err := F.Snapshot(ctx, id)
+		if err != nil {
+			return err
+		}
+		for _, x := range s.Albums {
+			if x.ID == a.AlbumID {
+				return F.RemoveFromAlbum(ctx, a.AlbumID, id)
 			}
 		}
 		return nil

@@ -116,6 +116,8 @@ func TestWriteParams(t *testing.T) {
 		c.SetDates(ctx, "1", taken, "0"),
 		c.SetGeo(ctx, "1", Geo{Lat: "45.1", Lon: "9.2", Accuracy: 16}),
 		c.AddPerson(ctx, "1", "n@N1"),
+		c.AddToAlbum(ctx, "55", "1"),
+		c.RemoveFromAlbum(ctx, "55", "1"),
 		c.Delete(ctx, "1"),
 		c.SetPerms(ctx, "1", Privacy{}, -1, -1),
 	}
@@ -141,9 +143,11 @@ func TestWriteParams(t *testing.T) {
 	chk(4, "flickr.photos.setDates", "date_taken", "2026-09-13 16:23:29", "date_taken_granularity", "0")
 	chk(5, "flickr.photos.geo.setLocation", "lat", "45.1", "lon", "9.2", "accuracy", "16")
 	chk(6, "flickr.photos.people.add", "user_id", "n@N1")
-	chk(7, "flickr.photos.delete", "photo_id", "1")
+	chk(7, "flickr.photosets.addPhoto", "photoset_id", "55", "photo_id", "1")
+	chk(8, "flickr.photosets.removePhoto", "photoset_id", "55", "photo_id", "1")
+	chk(9, "flickr.photos.delete", "photo_id", "1")
 	// valori sconosciuti (-1): ripiego documentato 3/2
-	chk(8, "flickr.photos.setPerms", "is_public", "0", "perm_comment", "3", "perm_addmeta", "2")
+	chk(10, "flickr.photos.setPerms", "is_public", "0", "perm_comment", "3", "perm_addmeta", "2")
 }
 
 func TestReplaceHTTPStatusError(t *testing.T) {

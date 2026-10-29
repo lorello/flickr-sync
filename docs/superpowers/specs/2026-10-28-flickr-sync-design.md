@@ -72,8 +72,11 @@ Due modi di salvare nell'editor di Google Foto, entrambi da gestire:
 ## Regola dura
 
 **Mai buttare via contenuto pubblicato con statistiche non zero.** "Statistiche" = viste,
-preferiti, commenti, appartenenza ad album o gruppi, persone taggate, note. Se un'azione
-le farebbe perdere, l'agente non agisce e chiede.
+preferiti, commenti, appartenenza a gruppi o ad album **non automatici**, note. Se un'azione
+le farebbe perdere, l'agente non agisce e chiede. Non contano come statistiche (decisione
+utente 2026-10-29): le persone taggate e l'album di caricamento automatico dell'app
+("Auto caricamento", "Auto Upload"; elenco modificabile con `FLICKRSYNC_AUTO_ALBUMS`,
+titoli separati da virgola), perché li imposta il proprietario o l'app stessa.
 
 Le statistiche si **rileggono dal vivo** subito prima di ogni azione distruttiva
 (replace o cancellazione), mai da dati vecchi della scansione.
@@ -115,6 +118,7 @@ copiano dall'originale alla copia (decisione dell'utente):
 - tag (unione con quelli della copia);
 - geo;
 - persone taggate;
+- album non automatici dell'originale a cui la copia non appartiene (decisione utente 2026-10-29);
 - **privacy: la copia prende la privacy dell'originale.**
 
 Eccezione: se la copia è stata resa privata da flickr-guard, non la si rende pubblica;

@@ -179,6 +179,16 @@ func (c *Client) RemovePerson(ctx context.Context, id, nsid string) error {
 	return c.write(ctx, "flickr.photos.people.delete", map[string]string{"photo_id": id, "user_id": nsid})
 }
 
+// AddToAlbum aggiunge la foto all'album (photoset).
+func (c *Client) AddToAlbum(ctx context.Context, albumID, photoID string) error {
+	return c.write(ctx, "flickr.photosets.addPhoto", map[string]string{"photoset_id": albumID, "photo_id": photoID})
+}
+
+// RemoveFromAlbum toglie la foto dall'album (photoset).
+func (c *Client) RemoveFromAlbum(ctx context.Context, albumID, photoID string) error {
+	return c.write(ctx, "flickr.photosets.removePhoto", map[string]string{"photoset_id": albumID, "photo_id": photoID})
+}
+
 // Delete cancella DEFINITIVAMENTE la foto. Richiede un token con permesso
 // `delete` (quello attuale e' `write`: Flickr risponde con codice 99).
 func (c *Client) Delete(ctx context.Context, id string) error {

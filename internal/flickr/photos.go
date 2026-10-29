@@ -20,12 +20,51 @@ const (
 type Privacy struct{ Public, Friend, Family bool }
 
 // Stats raccoglie le interazioni che rendono una foto "non sostituibile alla cieca".
+// Albums conta solo gli album NON automatici; People e' solo informativo.
 type Stats struct{ Views, Faves, Comments, Notes, People, Albums, Groups int }
 
-// Any dice se c'e' almeno una statistica non zero.
+// Any dice se c'e' almeno una statistica non zero. Persone e album di
+// caricamento automatico non contano: li imposta il proprietario o l'app
+// (decisione utente 2026-10-29).
 func (s Stats) Any() bool {
 	return s.Views > 0 || s.Faves > 0 || s.Comments > 0 || s.Notes > 0 ||
-		s.People > 0 || s.Albums > 0 || s.Groups > 0
+		s.Albums > 0 || s.Groups > 0
+}
+
+// Album e' un album (photoset) che contiene la foto.
+type Album struct{ ID, Title string }
+
+// DefaultAutoAlbums sono i titoli degli album riempiti in automatico dall'app.
+var DefaultAutoAlbums = []string{"Auto caricamento", "Auto Upload"}
+
+// AutoAlbumsEnv e' la variabile con l'elenco (separato da virgole) che
+// sostituisce DefaultAutoAlbums.
+const AutoAlbumsEnv = "FLICKRSYNC_AUTO_ALBUMS"
+
+// ParseAutoAlbums spezza un elenco separato da virgole, scartando i vuoti.
+func ParseAutoAlbums(v string) []string {
+	var out []string
+	for _, p := range strings.Split(v, ",") {
+		if p = strings.TrimSpace(p); p != "" {
+			out = append(out, p)
+		}
+	}
+	return out
+}
+
+// IsAutoAlbum dice se il titolo e' di un album automatico (senza maiuscole/spazi).
+func (c *Client) IsAutoAlbum(title string) bool {
+	list := c.autoAlbums
+	if list == nil {
+		list = DefaultAutoAlbums
+	}
+	t := strings.TrimSpace(title)
+	for _, a := range list {
+		if strings.EqualFold(t, strings.TrimSpace(a)) {
+			return true
+		}
+	}
+	return false
 }
 
 // Tag e' un tag con l'id che serve per rimuoverlo.
@@ -57,6 +96,7 @@ type Snapshot struct {
 	TakenGranularity       string
 	Geo                    *Geo
 	People                 []string // nsid
+	Albums                 []Album  // tutti, automatici inclusi
 	Stats                  Stats
 	Uploaded, LastUpdate   time.Time
 	OriginalURL            string
@@ -222,7 +262,15 @@ func (c *Client) snapshot(ctx context.Context, id string) (Snapshot, error) {
 	}
 	sets, _ := ctxs["set"].([]any)
 	pools, _ := ctxs["pool"].([]any)
-	s.Stats.Albums, s.Stats.Groups = len(sets), len(pools)
+	s.Stats.Groups = len(pools)
+	for _, it := range sets {
+		a := obj(it)
+		al := Album{ID: asStr(a["id"]), Title: content(a["title"])}
+		s.Albums = append(s.Albums, al)
+		if !c.IsAutoAlbum(al.Title) {
+			s.Stats.Albums++
+		}
+	}
 
 	ppl, err := c.call(ctx, "flickr.photos.people.getList", map[string]string{"photo_id": id}, false)
 	if err != nil {
@@ -236,7 +284,7 @@ func (c *Client) snapshot(ctx context.Context, id string) (Snapshot, error) {
 	}
 	s.Stats.People = len(s.People)
 	if s.Stats.People == 0 && asInt(obj(info["people"])["haspeople"]) == 1 {
-		s.Stats.People = 1 // flag set but list not visible to us: still counts
+		s.Stats.People = 1 // flag set but list not visible to us (display only)
 	}
 
 	geo, err := c.call(ctx, "flickr.photos.geo.getLocation", map[string]string{"photo_id": id}, false)

@@ -322,3 +322,67 @@ func TestSnapshotPermissions(t *testing.T) {
 		t.Fatalf("assenti: %d %d %v", s.PermComment, s.PermAddMeta, err)
 	}
 }
+
+func TestStatsIgnoresPeople(t *testing.T) {
+	if (Stats{People: 3}).Any() {
+		t.Error("people must not count as statistics")
+	}
+	if !(Stats{Albums: 1}).Any() {
+		t.Error("non-auto album must count")
+	}
+}
+
+func ctxSets(h map[string]func(url.Values) any, sets ...map[string]any) {
+	var l []any
+	for _, s := range sets {
+		l = append(l, s)
+	}
+	h["flickr.photos.getAllContexts"] = func(url.Values) any { return ok(map[string]any{"set": l}) }
+}
+
+func TestSnapshotAlbumsAutoNotCounted(t *testing.T) {
+	h := snapshotHandlers(func(url.Values) any { return map[string]any{"stat": "fail", "code": 2, "message": "x"} })
+	h["flickr.photos.getInfo"] = func(q url.Values) any {
+		return ok(map[string]any{"photo": map[string]any{
+			"title": map[string]any{"_content": "T"}, "visibility": map[string]any{"ispublic": 1},
+			"dates": map[string]any{}, "comments": map[string]any{"_content": "0"},
+			"people": map[string]any{"haspeople": 1}}})
+	}
+	h["flickr.photos.getFavorites"] = func(url.Values) any { return ok(map[string]any{"photo": map[string]any{"total": "0"}}) }
+	ctxSets(h, map[string]any{"id": "a1", "title": " auto CARICAMENTO "})
+	c, _ := newFake(t, h)
+	s, err := c.Snapshot(context.Background(), "9")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(s.Albums) != 1 || s.Albums[0] != (Album{ID: "a1", Title: " auto CARICAMENTO "}) || s.Stats.Albums != 0 || s.Stats.People != 1 || s.Stats.Any() {
+		t.Fatalf("%+v", s)
+	}
+	ctxSets(h, map[string]any{"id": "a1", "title": "Auto Upload"}, map[string]any{"id": "s2", "title": "Sardegna"})
+	s, _ = c.Snapshot(context.Background(), "9")
+	if len(s.Albums) != 2 || s.Albums[1] != (Album{ID: "s2", Title: "Sardegna"}) || s.Stats.Albums != 1 || !s.Stats.Any() {
+		t.Fatalf("%+v", s)
+	}
+}
+
+func TestAutoAlbumsOverride(t *testing.T) {
+	if got := ParseAutoAlbums(" Foo , bar,,"); len(got) != 2 || got[0] != "Foo" || got[1] != "bar" {
+		t.Fatalf("%q", got)
+	}
+	h := snapshotHandlers(func(url.Values) any { return map[string]any{"stat": "fail", "code": 2, "message": "x"} })
+	ctxSets(h, map[string]any{"id": "a1", "title": "Auto caricamento"}, map[string]any{"id": "f", "title": "foo"})
+	c, _ := newFake(t, h)
+	c.autoAlbums = ParseAutoAlbums("FOO")
+	s, err := c.Snapshot(context.Background(), "9")
+	if err != nil || s.Stats.Albums != 1 {
+		t.Fatalf("%+v %v", s.Stats, err)
+	}
+	t.Setenv("FLICKRSYNC_AUTO_ALBUMS", "x, y")
+	for _, k := range []string{"FLICKRGO_API_KEY", "FLICKRGO_API_SECRET", "FLICKR_OAUTH_TOKEN", "FLICKR_OAUTH_TOKEN_SECRET"} {
+		t.Setenv(k, "v")
+	}
+	nc, err := NewFromEnv()
+	if err != nil || len(nc.autoAlbums) != 2 || nc.autoAlbums[1] != "y" {
+		t.Fatalf("%v %v", nc, err)
+	}
+}

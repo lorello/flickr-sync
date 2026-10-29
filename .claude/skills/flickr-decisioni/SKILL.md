@@ -13,7 +13,7 @@ Binario: `~/bin/flickr-sync`. Serve che i secret siano caricati (`personal-secre
 - Proattivamente solo comandi di lettura: `status`, `pending`, `plan`, `show <caso>`, `log`.
 - `decide`, `approve`, `undo`, `retry`, `mode`, `purge` solo su richiesta esplicita dell'utente, mai di iniziativa. Unica eccezione: `retry <caso>` su un caso `ask` vecchio (sotto), che rilegge Flickr ma non vi scrive — mai però su casi con `dopo annullamento: sì` o con un'azione `partial`/`running`/`undoing`/`undo_partial`: lì `retry` toglie una protezione e va chiesto all'utente.
 - `approve` e `decide` (tranne `skip`) funzionano solo in modalità `manual` o `auto`: in `dry-run` vengono rifiutati. Il cambio di modalità lo decide l'utente.
-- `decide <caso> keep-copy|replace-original` **può cestinare una foto che ha statistiche** (a differenza della tabella automatica). Prima di lanciarlo, elencare all'utente le statistiche (viste, preferiti, commenti, note, persone, album, gruppi) di ogni foto che finirebbe nel cestino, presi da `show`, e chiedere una conferma esplicita per quel caso.
+- `decide <caso> keep-copy|replace-original` **può cestinare una foto che ha statistiche** (a differenza della tabella automatica). Prima di lanciarlo, elencare all'utente le statistiche (viste, preferiti, commenti, note, album non automatici, gruppi; persone e album automatico sono mostrati ma non contano) di ogni foto che finirebbe nel cestino, presi da `show`, e chiedere una conferma esplicita per quel caso.
 - Undo dal più recente al più vecchio: per un caso con più azioni si annulla prima l'ultima (`flickr-sync log` per gli id); la CLI rifiuta un undo fuori ordine.
 - Dopo ogni comando di scrittura mostrare `flickr-sync log 5`.
 

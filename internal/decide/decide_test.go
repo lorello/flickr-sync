@@ -245,3 +245,14 @@ func TestDecideTrashTagTrust(t *testing.T) {
 		t.Fatalf("trashed+guard: %+v", d)
 	}
 }
+
+// Decisione utente 2026-10-29: persone e album automatici non sono statistiche.
+func TestDecidePeopleAndAutoAlbumAreNotStats(t *testing.T) {
+	st := flickr.Stats{People: 1} // Albums conta solo quelli non automatici: 0
+	c := Case{Event: copyEv(), Now: now,
+		Originals: []flickr.Snapshot{snap("o", st)},
+		Copies:    map[int][]flickr.Snapshot{2: {snap("c", st)}}}
+	if d := Decide(c); d.Kind != KeepCopyTrashOriginal || d.Row != 1 {
+		t.Fatalf("got %+v", d)
+	}
+}

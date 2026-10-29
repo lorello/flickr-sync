@@ -112,6 +112,9 @@ type Config struct {
 	// ne' per il download dei file. 0 = nessuna pausa (test); NewFromEnv usa
 	// DefaultMinInterval.
 	MinInterval time.Duration
+	// AutoAlbums: titoli degli album automatici (non contano come
+	// statistiche). nil = DefaultAutoAlbums.
+	AutoAlbums []string
 }
 
 // Client parla con Flickr firmando OAuth 1.0a.
@@ -122,6 +125,7 @@ type Client struct {
 	sleep                           func(time.Duration)
 	now                             func() time.Time
 
+	autoAlbums  []string
 	minInterval time.Duration
 	paceMu      sync.Mutex
 	lastCall    time.Time
@@ -145,6 +149,7 @@ func New(cfg Config) *Client {
 		baseURL: base, uploadURL: up, key: cfg.APIKey, secret: cfg.APISecret,
 		token: cfg.Token, tokenSecret: cfg.TokenSecret,
 		http: hc, sleep: time.Sleep, now: time.Now, minInterval: cfg.MinInterval,
+		autoAlbums: cfg.AutoAlbums,
 	}
 }
 
@@ -166,6 +171,7 @@ func NewFromEnv() (*Client, error) {
 		APIKey: vars["FLICKRGO_API_KEY"], APISecret: vars["FLICKRGO_API_SECRET"],
 		Token: vars["FLICKR_OAUTH_TOKEN"], TokenSecret: vars["FLICKR_OAUTH_TOKEN_SECRET"],
 		MinInterval: DefaultMinInterval,
+		AutoAlbums:  ParseAutoAlbums(os.Getenv(AutoAlbumsEnv)),
 	}), nil
 }
 
