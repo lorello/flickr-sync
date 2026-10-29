@@ -62,6 +62,8 @@ comandi:
   log [N]                               ultime N azioni (default 20)
   mode [dry-run|manual|auto]            mostra o imposta la modalità
   purge [--older-than 30d] [--yes]      elenca (o cancella) le foto nel cestino
+  albums-cleanup [--yes]                elenca (o esegue) le foto cestinate da togliere
+                                        dagli album della foto che resta (azioni già fatte)
   status                                modalità, conteggi, permessi del token
 `
 
@@ -141,6 +143,8 @@ func (a *app) run(ctx context.Context, args []string) int {
 		"retry":   {a.cmdRetry, true},
 		"mode":    {a.cmdMode, true},
 		"purge":   {a.cmdPurge, true},
+
+		"albums-cleanup": {a.cmdAlbumsCleanup, true},
 	}
 	c, ok := cmds[cmd]
 	if !ok {
@@ -1564,6 +1568,48 @@ func (a *app) cmdPurge(ctx context.Context, args []string) error {
 		if terr := a.rep.Task(purgeKey, "DONE", "", ""); terr != nil {
 			a.warn("journal: %v", terr)
 		}
+	}
+	return err
+}
+
+// cmdAlbumsCleanup recupera le azioni eseguite prima di remove_from_album:
+// toglie le foto cestinate dagli album non automatici della foto che resta.
+// Senza --yes solo elenco; con --yes una nuova azione per caso (annullabile:
+// e' l'azione piu' recente del caso, va annullata per prima).
+func (a *app) cmdAlbumsCleanup(ctx context.Context, args []string) error {
+	fs := flag.NewFlagSet("albums-cleanup", flag.ContinueOnError)
+	fs.SetOutput(a.stderr)
+	yes := fs.Bool("yes", false, "esegue le rimozioni")
+	if err := fs.Parse(args); err != nil || fs.NArg() > 0 {
+		return fail("uso: albums-cleanup [--yes]")
+	}
+	if a.st.Mode() == store.ModeDryRun {
+		return fail("modalità dry-run: albums-cleanup rifiutato (passare a manual con `flickr-sync mode manual`)")
+	}
+	ex, err := a.executor()
+	if err != nil {
+		return err
+	}
+	res, err := ex.AlbumsCleanup(ctx, *yes)
+	verb := "tolgo"
+	if *yes {
+		verb = "tolta"
+	}
+	cases := map[string]bool{}
+	for _, r := range res.Removals {
+		cases[r.CaseID] = true
+		a.out("%s: %s %s da '%s' (resta %s, caso %s)", r.ActionID, verb, r.PhotoID, r.Album.Title, r.KeptID, r.CaseID)
+	}
+	for _, x := range res.Actions {
+		a.out("%s  %s  %s  (undo: `flickr-sync undo %s`)", x.ID, x.CaseID, x.Status, x.ID)
+	}
+	switch {
+	case len(res.Removals) == 0:
+		a.out("nessuna foto cestinata da togliere dagli album")
+	case *yes:
+		a.out("%d rimozioni in %d casi, %d azioni registrate", len(res.Removals), len(cases), len(res.Actions))
+	default:
+		a.out("%d rimozioni in %d casi: rilanciare con --yes per eseguirle", len(res.Removals), len(cases))
 	}
 	return err
 }

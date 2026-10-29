@@ -44,7 +44,10 @@ type fphoto struct {
 	Views, Faves    int
 	Tags            []ftag
 	Posted          int64 // 0 = 1757780000
+	Albums          []string // id album; titolo = albumTitles[id] (o l'id)
 }
+
+var albumTitles = map[string]string{"A": "the joy of dressing", "auto1": "Auto caricamento"}
 
 type fakeFlickr struct {
 	t        *testing.T
@@ -185,6 +188,31 @@ func (f *fakeFlickr) serve(w http.ResponseWriter, r *http.Request) {
 	case "flickr.photos.getFavorites":
 		enc.Encode(ok(map[string]any{"photo": map[string]any{"total": fmt.Sprint(p.Faves)}}))
 	case "flickr.photos.getAllContexts":
+		sets := []any{}
+		for _, id := range p.Albums {
+			title := albumTitles[id]
+			if title == "" {
+				title = id
+			}
+			sets = append(sets, map[string]any{"id": id, "title": title})
+		}
+		if len(sets) == 0 {
+			enc.Encode(ok(map[string]any{}))
+			return
+		}
+		enc.Encode(ok(map[string]any{"set": sets}))
+	case "flickr.photosets.addPhoto":
+		f.writes = append(f.writes, m+" "+p.ID+" "+q.Get("photoset_id"))
+		p.Albums = append(p.Albums, q.Get("photoset_id"))
+		enc.Encode(ok(map[string]any{}))
+	case "flickr.photosets.removePhoto":
+		f.writes = append(f.writes, m+" "+p.ID+" "+q.Get("photoset_id"))
+		for i, a := range p.Albums {
+			if a == q.Get("photoset_id") {
+				p.Albums = append(p.Albums[:i:i], p.Albums[i+1:]...)
+				break
+			}
+		}
 		enc.Encode(ok(map[string]any{}))
 	case "flickr.photos.people.getList":
 		enc.Encode(ok(map[string]any{"people": map[string]any{"total": 0}}))
