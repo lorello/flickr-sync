@@ -100,13 +100,13 @@ func TestApproveBlockCountRefreshed(t *testing.T) {
 	h.file(b2+"~2.jpg", []byte("copy2"), t0.Add(-48*time.Hour))
 	h.mustRun("mode", "manual")
 	h.mustRun("scan")
-	if j := h.journalToday(); !strings.Contains(j, "- TODO flickr-sync: 2 casi pronti da approvare") {
+	if j := h.journalToday(); !strings.Contains(j, "- TODO flickr-sync: 2 foto modificate in Google Foto da allineare su Flickr (da approvare)\n") {
 		t.Fatalf("journal %q", j)
 	}
 	h.mustRun("approve", base)
 	j := h.journalToday()
-	if !strings.Contains(j, "- DONE flickr-sync: 2 casi pronti da approvare") || !strings.Contains(j, "- TODO flickr-sync: 1 casi pronti da approvare") ||
-		strings.Contains(j, "- TODO flickr-sync: 2 casi") {
+	if !strings.Contains(j, "- DONE flickr-sync: 2 foto modificate in Google Foto da allineare su Flickr (da approvare)\n") || !strings.Contains(j, "- TODO flickr-sync: 1 foto modificate in Google Foto da allineare su Flickr (da approvare)\n") ||
+		strings.Contains(j, "- TODO flickr-sync: 2 foto") {
 		t.Fatalf("journal %q", j)
 	}
 }

@@ -115,7 +115,7 @@ func (r *Report) Done(a store.Action, c store.CaseRec) {
 	if a.MotionNote {
 		line += " — era una Motion Photo con link del motion-scanner, controllare"
 	}
-	if err := r.appendToday(line + "\n"); err != nil {
+	if err := r.appendBlock(line + "\n"); err != nil {
 		r.logf("journal: %v", err)
 	}
 	var err error
@@ -238,6 +238,38 @@ func actionText(a store.Action, c store.CaseRec) string {
 	return describe(a.Status, d.Kind) + " " + links(c, actionPhotos(a, c))
 }
 
+// ProposalLine: riga figlia del TODO "da approvare" per un caso pending:
+// "<base> — azione proposta con link a ogni foto coinvolta".
+func ProposalLine(c store.CaseRec) string {
+	title := c.Base
+	if title == "" {
+		title = c.ID
+	}
+	d := c.Decision
+	var act string
+	switch d.Kind {
+	case decide.KeepCopyTrashOriginal:
+		act = "tengo la versione ritoccata " + photoLink(c, targetPhoto(d))
+		if len(d.Trash) > 0 {
+			act += ", cestino " + trashedList(c, d.Trash)
+		}
+	case decide.ReplaceOriginalTrashCopy:
+		act = "sostituisco il file dell'originale " + photoLink(c, d.ReplaceTarget) + " con la copia ritoccata"
+		switch len(d.Trash) {
+		case 0:
+		case 1:
+			act += ", cestino la copia " + links(c, d.Trash)
+		default:
+			act += ", cestino le copie " + links(c, d.Trash)
+		}
+	case decide.ReplaceOriginal:
+		act = "sostituisco il file con la versione ritoccata " + photoLink(c, d.ReplaceTarget)
+	default:
+		act = "azione proposta su " + links(c, append([]string{targetPhoto(d)}, d.Trash...))
+	}
+	return title + " — " + act
+}
+
 func targetPhoto(d decide.Decision) string {
 	if d.Kind == decide.KeepCopyTrashOriginal && len(d.Keep) > 0 {
 		return d.Keep[0]
@@ -275,37 +307,123 @@ func (r *Report) journalPath(t time.Time) string {
 	return filepath.Join(r.JournalDir, t.Format("2006_01_02")+".md")
 }
 
-// appendToday aggiunge text in coda al journal di oggi (creandolo), con un
-// '\n' prima se il file non termina gia' con un a capo.
-func (r *Report) appendToday(text string) error {
+const (
+	agentiHead = "[[Agenti]]"
+	agentHead  = "[[Agente flickr-sync]]"
+)
+
+func indentOf(l string) int { return len(l) - len(strings.TrimLeft(l, " \t")) }
+
+// blockContent: testo di una riga "- testo" (senza indentazione ne' trattino),
+// ok=false se la riga non e' un blocco.
+func blockContent(l string) (string, bool) {
+	t := strings.TrimLeft(strings.TrimRight(l, "\r\n"), " \t")
+	if t == "-" {
+		return "", true
+	}
+	if !strings.HasPrefix(t, "- ") {
+		return "", false
+	}
+	return strings.TrimSpace(t[2:]), true
+}
+
+// subtreeEnd: indice (escluso) dell'ultima riga non vuota del sottoalbero del
+// blocco in head: finisce alla prossima riga non vuota con indentazione <= a
+// quella di head, o a fine file.
+func subtreeEnd(lines []string, head int) int {
+	base := indentOf(lines[head])
+	end := head + 1
+	for i := head + 1; i < len(lines); i++ {
+		if strings.TrimSpace(lines[i]) == "" {
+			continue
+		}
+		if indentOf(lines[i]) <= base {
+			break
+		}
+		end = i + 1
+	}
+	return end
+}
+
+// findChild: primo blocco con testo want (confronto senza maiuscole; per
+// [[Agenti]] anche "Agenti") alla indentazione indent a partire da from fino a to.
+func findChild(lines []string, from, to, indent int, want ...string) int {
+	for i := from; i < to; i++ {
+		if strings.TrimSpace(lines[i]) == "" || indentOf(lines[i]) != indent {
+			continue
+		}
+		c, ok := blockContent(lines[i])
+		if !ok {
+			continue
+		}
+		for _, w := range want {
+			if strings.EqualFold(c, w) {
+				return i
+			}
+		}
+	}
+	return -1
+}
+
+// insertUnderAgent inserisce le righe del blocco (con '\n', indentazione
+// relativa) come ultimi figli di [[Agenti]] > [[Agente flickr-sync]],
+// creando le due intestazioni se mancano. Le righe esistenti non si toccano.
+func insertUnderAgent(lines []string, block []string) []string {
+	if n := len(lines); n > 0 && lines[n-1] == "" { // SplitAfter: coda vuota
+		lines = lines[:n-1]
+	}
+	withNL := func(l string) string {
+		if !strings.HasSuffix(l, "\n") {
+			return l + "\n"
+		}
+		return l
+	}
+	pre := func(ind string, ls []string) []string {
+		var out []string
+		for _, l := range ls {
+			out = append(out, ind+l)
+		}
+		return out
+	}
+	splice := func(at int, add []string) {
+		if at > 0 {
+			lines[at-1] = withNL(lines[at-1])
+		}
+		lines = append(lines[:at], append(add, lines[at:]...)...)
+	}
+	ag := findChild(lines, 0, len(lines), 0, agentiHead, "Agenti")
+	if ag < 0 {
+		add := append([]string{"- " + agentiHead + "\n", "\t- " + agentHead + "\n"}, pre("\t\t", block)...)
+		splice(len(lines), add)
+		return lines
+	}
+	end := subtreeEnd(lines, ag)
+	me := findChild(lines, ag+1, end, indentOf(lines[ag])+1, agentHead)
+	if me < 0 {
+		add := append([]string{"\t- " + agentHead + "\n"}, pre("\t\t", block)...)
+		splice(end, add)
+		return lines
+	}
+	splice(subtreeEnd(lines, me), pre(lines[me][:indentOf(lines[me])]+"\t", block))
+	return lines
+}
+
+// appendBlock scrive le righe del blocco nel journal di oggi (creandolo) sotto
+// [[Agenti]] > [[Agente flickr-sync]].
+func (r *Report) appendBlock(block ...string) error {
 	if err := os.MkdirAll(r.JournalDir, 0o755); err != nil {
 		return err
 	}
 	p := r.journalPath(r.now())
-	f, err := os.OpenFile(p, os.O_APPEND|os.O_CREATE|os.O_RDWR, 0o644)
-	if err != nil {
+	var lines []string
+	b, err := os.ReadFile(p)
+	switch {
+	case err == nil:
+		lines = strings.SplitAfter(string(b), "\n")
+	case !os.IsNotExist(err):
 		return err
 	}
-	st, err := f.Stat()
-	if err != nil {
-		f.Close()
-		return err
-	}
-	if n := st.Size(); n > 0 {
-		last := make([]byte, 1)
-		if _, err := f.ReadAt(last, n-1); err != nil {
-			f.Close()
-			return err
-		}
-		if last[0] != '\n' {
-			text = "\n" + text
-		}
-	}
-	if _, err := f.WriteString(text); err != nil {
-		f.Close()
-		return err
-	}
-	return f.Close()
+	return rewrite(p, strings.Join(insertUnderAgent(lines, block), ""))
 }
 
 var (
@@ -371,6 +489,12 @@ func (r *Report) find(key string) (*found, error) {
 // uno nuovo in coda al journal di oggi, per DONE non si fa nulla. Senza
 // blocco, DONE non scrive nulla.
 func (r *Report) Task(key, marker, text, cmd string) error {
+	return r.TaskTree(key, marker, text, cmd, nil)
+}
+
+// TaskTree: come Task, con blocchi figli (una riga di testo ciascuno) scritti
+// dopo le proprieta' (Logseq vuole le proprieta' subito sotto la prima riga).
+func (r *Report) TaskTree(key, marker, text, cmd string, children []string) error {
 	switch marker {
 	case "TODO", "DOING", "DONE":
 	default:
@@ -391,13 +515,40 @@ func (r *Report) Task(key, marker, text, cmd string) error {
 	if marker == "DONE" {
 		return nil
 	}
-	return r.appendToday(fmt.Sprintf("- %s flickr-sync: %s\n\tflickr-sync:: %s\n\tcomando:: %s\n", marker, text, key, cmd))
+	block := []string{
+		fmt.Sprintf("- %s flickr-sync: %s\n", marker, text),
+		fmt.Sprintf("\tflickr-sync:: %s\n", key),
+		fmt.Sprintf("\tcomando:: %s\n", cmd),
+	}
+	for _, c := range children {
+		block = append(block, "\t- "+c+"\n")
+	}
+	return r.appendBlock(block...)
 }
 
 // Retask: come Task, ma se il blocco aperto di key ha un testo diverso (es.
 // il conteggio dei casi da approvare) lo chiude (DONE, solo il marcatore) e
 // ne appende uno nuovo col testo aggiornato.
 func (r *Report) Retask(key, marker, text, cmd string) error {
+	return r.RetaskTree(key, marker, text, cmd, nil)
+}
+
+// openChildren: testi dei blocchi figli diretti del blocco f (dopo le proprieta').
+func (f *found) openChildren() []string {
+	end := subtreeEnd(f.lines, f.head)
+	var out []string
+	for i := f.head + 1; i < end; i++ {
+		if c, ok := blockContent(f.lines[i]); ok && indentOf(f.lines[i]) == indentOf(f.lines[f.head])+1 {
+			out = append(out, c)
+		}
+	}
+	return out
+}
+
+// RetaskTree: Retask con blocchi figli; anche una lista di figli diversa
+// (stesso conteggio, casi diversi) chiude il blocco e ne apre uno nuovo. La
+// lista di un blocco chiuso non si modifica mai.
+func (r *Report) RetaskTree(key, marker, text, cmd string, children []string) error {
 	f, err := r.find(key)
 	if err != nil {
 		return err
@@ -405,13 +556,14 @@ func (r *Report) Retask(key, marker, text, cmd string) error {
 	if f != nil && f.marker != "DONE" {
 		head := strings.TrimRight(f.lines[f.head], "\r\n")
 		m := headLine.FindStringSubmatchIndex(head)
-		if f.marker != marker || head[m[1]:] != "flickr-sync: "+text {
+		if f.marker != marker || head[m[1]:] != "flickr-sync: "+text ||
+			strings.Join(f.openChildren(), "\n") != strings.Join(children, "\n") {
 			if err := r.Task(key, "DONE", "", ""); err != nil {
 				return err
 			}
 		}
 	}
-	return r.Task(key, marker, text, cmd)
+	return r.TaskTree(key, marker, text, cmd, children)
 }
 
 // SwitchTo: se il blocco aperto di key ha un altro marcatore (es. TODO

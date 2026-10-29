@@ -860,17 +860,20 @@ func (a *app) approveTask() {
 		return
 	}
 	n := 0
+	var kids []string
 	for _, c := range cs {
 		if c.Status == "pending" {
 			n++
+			kids = append(kids, report.ProposalLine(c))
 		}
 	}
 	switch {
 	case n == 0:
 		err = a.rep.Task(approveKey, "DONE", "", "")
 	case a.st.Mode() == store.ModeManual:
-		err = a.rep.Retask(approveKey, "TODO", fmt.Sprintf("%d casi pronti da approvare", n),
-			"`flickr-sync plan` / `flickr-sync approve --next 3`")
+		err = a.rep.RetaskTree(approveKey, "TODO",
+			fmt.Sprintf("%d foto modificate in Google Foto da allineare su Flickr (da approvare)", n),
+			"`flickr-sync approve <case>…` oppure /flickr-decisioni", kids)
 	}
 	if err != nil {
 		a.warn("journal: %v", err)
