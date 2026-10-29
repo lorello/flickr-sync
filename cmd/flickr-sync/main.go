@@ -8,6 +8,7 @@ package main
 
 import (
 	"context"
+	"crypto/md5"
 	"errors"
 	"flag"
 	"fmt"
@@ -450,6 +451,9 @@ func (a *app) cmdShow(_ context.Context, args []string) error {
 	}
 	f := c.Live.Event.File
 	a.out("evento: %s  file: %s  mtime: %s", c.Live.Event.Kind, f.Path, f.ModTime.Local().Format("2006-01-02 15:04"))
+	if c.Live.DupCheck != "" {
+		a.out("titolo doppio: %s", c.Live.DupCheck)
+	}
 	show := func(label string, s flickr.Snapshot) {
 		if s.Partial {
 			a.out("%s  %s  %q  non letta (solo ricerca)  %s", label, s.ID, s.Title, report.PhotoURL(s.ID))
@@ -611,7 +615,62 @@ func (a *app) buildLive(ctx context.Context, base string, ev local.Event) (decid
 			live.Copies[n] = append(live.Copies[n], s)
 		}
 	}
+	if err := a.dupCheck(ctx, fc, &live); err != nil {
+		return decide.Case{}, err
+	}
 	return live, nil
+}
+
+// dupCheck: con 2 foto con lo stesso titolo (Google Foto "Salva" ricaricato
+// come foto nuova) confronta l'md5 dell'originale scaricato di ognuna con
+// quello del file locale originale e, se ne combacia esattamente una, la
+// segna in live.DupCopyID (la copia modificata). Solo per i titoli doppi
+// (decide.DupCandidates): nessun download negli altri casi.
+func (a *app) dupCheck(ctx context.Context, fc *flickr.Client, live *decide.Case) error {
+	cands, note := decide.DupCandidates(*live)
+	live.DupCopyID, live.DupCheck = "", note
+	if len(cands) == 0 {
+		return nil
+	}
+	loc, err := md5File(live.Event.File.Path)
+	if err != nil {
+		return fmt.Errorf("md5 file locale: %w", err)
+	}
+	var match []string
+	for _, s := range cands {
+		b, err := fc.DownloadOriginal(ctx, s)
+		if err != nil {
+			return fmt.Errorf("download originale %s per md5: %w", s.ID, err)
+		}
+		if md5.Sum(b) == loc {
+			match = append(match, s.ID)
+		}
+	}
+	switch len(match) {
+	case 0:
+		live.DupCheck = "md5: nessuna foto uguale al file locale"
+	case 1:
+		live.DupCopyID = match[0]
+		live.DupCheck = "md5: " + match[0] + " uguale al file locale"
+	default:
+		live.DupCheck = fmt.Sprintf("md5: %d foto uguali al file locale", len(match))
+	}
+	return nil
+}
+
+func md5File(path string) ([md5.Size]byte, error) {
+	var sum [md5.Size]byte
+	f, err := os.Open(path)
+	if err != nil {
+		return sum, err
+	}
+	defer f.Close()
+	h := md5.New()
+	if _, err := io.Copy(h, f); err != nil {
+		return sum, err
+	}
+	copy(sum[:], h.Sum(nil))
+	return sum, nil
 }
 
 // evaluate valuta (o rivaluta) il caso base per l'evento ev, lo salva e
