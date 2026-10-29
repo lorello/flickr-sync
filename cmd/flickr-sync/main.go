@@ -24,6 +24,7 @@ import (
 
 	"flickrsync/internal/decide"
 	"flickrsync/internal/execute"
+	"flickrsync/internal/exifdate"
 	"flickrsync/internal/flickr"
 	"flickrsync/internal/local"
 	"flickrsync/internal/report"
@@ -628,8 +629,10 @@ func (a *app) buildLive(ctx context.Context, base string, ev local.Event) (decid
 
 // dupCheck: con 2 foto con lo stesso titolo (Google Foto "Salva" ricaricato
 // come foto nuova) confronta l'md5 dell'originale scaricato di ognuna con
-// quello del file locale originale e, se ne combacia esattamente una, la
-// segna in live.DupCopyID (la copia modificata). Solo per i titoli doppi
+// quello del file locale e, se ne combacia esattamente una, la candida a
+// live.DupCopyID (la copia modificata). La candidata diventa DupCopyID solo
+// se passano anche i controlli sulle date EXIF (dupDates); altrimenti il
+// caso va in ask col motivo in live.DupCheck. Solo per i titoli doppi
 // (decide.DupCandidates): nessun download negli altri casi.
 func (a *app) dupCheck(ctx context.Context, fc *flickr.Client, live *decide.Case) error {
 	cands, note := decide.DupCandidates(*live)
@@ -637,16 +640,19 @@ func (a *app) dupCheck(ctx context.Context, fc *flickr.Client, live *decide.Case
 	if len(cands) == 0 {
 		return nil
 	}
-	loc, err := md5File(live.Event.File.Path)
+	locBytes, err := os.ReadFile(live.Event.File.Path)
 	if err != nil {
 		return fmt.Errorf("md5 file locale: %w", err)
 	}
+	loc := md5.Sum(locBytes)
 	var match []string
+	files := map[string][]byte{}
 	for _, s := range cands {
 		b, err := fc.DownloadOriginal(ctx, s)
 		if err != nil {
 			return fmt.Errorf("download originale %s per md5: %w", s.ID, err)
 		}
+		files[s.ID] = b
 		if md5.Sum(b) == loc {
 			match = append(match, s.ID)
 		}
@@ -655,12 +661,57 @@ func (a *app) dupCheck(ctx context.Context, fc *flickr.Client, live *decide.Case
 	case 0:
 		live.DupCheck = "md5: nessuna foto uguale al file locale"
 	case 1:
-		live.DupCopyID = match[0]
-		live.DupCheck = "md5: " + match[0] + " uguale al file locale"
+		keep := match[0]
+		other := cands[0].ID
+		if other == keep {
+			other = cands[1].ID
+		}
+		dk, do, dl := exifdate.Read(files[keep]), exifdate.Read(files[other]), exifdate.Read(locBytes)
+		ok, why := dupDates(dk, do, dl)
+		live.DupCheck = fmt.Sprintf("md5: %s uguale al file locale; %s [copia %s: %s; altra %s: %s; locale: %s]",
+			keep, why, keep, fmtDates(dk), other, fmtDates(do), fmtDates(dl))
+		if ok {
+			live.DupCopyID = keep
+		}
 	default:
 		live.DupCheck = fmt.Sprintf("md5: %d foto uguali al file locale", len(match))
 	}
 	return nil
+}
+
+func fmtDates(d exifdate.Dates) string {
+	f := func(t time.Time) string {
+		if t.IsZero() {
+			return "-"
+		}
+		return t.Format("2006-01-02 15:04:05")
+	}
+	return "scatto " + f(d.Original) + " modifica " + f(d.Modify)
+}
+
+// dupDates: controlli EXIF sulla coppia (keeper = la foto con md5 uguale al
+// locale, other = l'altra). Passa solo se (1) stesso scatto: DateTimeOriginal
+// uguale al secondo fra keeper, altra e file locale; (2) il keeper e' stato
+// modificato dopo lo scatto (ModifyDate > DateTimeOriginal); (3) l'altra non
+// e' stata modificata dopo il keeper (ModifyDate other <= keeper). Date
+// mancanti = fallimento. Si usano apposta le date EXIF e NON `lastupdate` di
+// Flickr: quello cambia a ogni modifica di metadati o tag (es. i tag del
+// motion-scanner) e non dice se l'immagine e' stata editata.
+func dupDates(keep, other, loc exifdate.Dates) (bool, string) {
+	if keep.Original.IsZero() || other.Original.IsZero() || loc.Original.IsZero() ||
+		keep.Modify.IsZero() || other.Modify.IsZero() {
+		return false, "data EXIF mancante (DateTimeOriginal o ModifyDate)"
+	}
+	if !keep.Original.Equal(other.Original) || !keep.Original.Equal(loc.Original) {
+		return false, "DateTimeOriginal diverso fra le foto o il file locale"
+	}
+	if !keep.Modify.After(keep.Original) {
+		return false, "ModifyDate non successiva allo scatto: la copia non risulta modificata"
+	}
+	if other.Modify.After(keep.Modify) {
+		return false, "ModifyDate dell'altra foto piu' recente della copia: qualcuno l'ha modificata dopo"
+	}
+	return true, "date EXIF ok"
 }
 
 func md5File(path string) ([md5.Size]byte, error) {
