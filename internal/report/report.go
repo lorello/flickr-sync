@@ -101,16 +101,13 @@ func (r *Report) Done(a store.Action, c store.CaseRec) {
 	if title == "" {
 		title = c.ID
 	}
+	// link del caso (blocchi DOING): la foto principale
 	photo := targetPhoto(c.Decision)
 	link := "[" + title + "]"
 	if photo != "" {
 		link += "(" + PhotoURL(photo) + ")"
 	}
-	desc := describe(a.Status, c.Decision.Kind)
-	if a.Kind == store.KindAlbumsCleanup && a.Status == "done" {
-		desc = "tolte dagli album le foto cestinate di"
-	}
-	line := fmt.Sprintf("- flickr-sync: %s %s (azione #%s", desc, link, a.ID)
+	line := fmt.Sprintf("- flickr-sync: %s (azione #%s", actionText(a, c), a.ID)
 	if a.Status != "undone" {
 		line += fmt.Sprintf(", undo: `flickr-sync undo %s`", a.ID)
 	}
@@ -135,6 +132,110 @@ func (r *Report) Done(a store.Action, c store.CaseRec) {
 	if err != nil {
 		r.logf("journal: %v", err)
 	}
+}
+
+// photoLink: [titolo](url) della foto id; titolo dai dati live del caso, se
+// assente il titolo del caso per l'originale sostituito, altrimenti l'id.
+func photoLink(c store.CaseRec, id string) string {
+	t := ""
+	if c.Live != nil {
+		for _, s := range c.Live.Originals {
+			if s.ID == id {
+				t = s.Title
+			}
+		}
+		for _, ss := range c.Live.Copies {
+			for _, s := range ss {
+				if s.ID == id {
+					t = s.Title
+				}
+			}
+		}
+	}
+	if t == "" && id == c.Decision.ReplaceTarget {
+		t = c.Base
+		if t == "" {
+			t = c.ID
+		}
+	}
+	if t == "" {
+		t = id
+	}
+	return "[" + t + "](" + PhotoURL(id) + ")"
+}
+
+func links(c store.CaseRec, ids []string) string {
+	var out []string
+	seen := map[string]bool{}
+	for _, id := range ids {
+		if id != "" && !seen[id] {
+			seen[id] = true
+			out = append(out, photoLink(c, id))
+		}
+	}
+	return strings.Join(out, ", ")
+}
+
+// trashedList: "l'originale [..], la copia [..]" per le foto cestinate.
+func trashedList(c store.CaseRec, ids []string) string {
+	var out []string
+	for _, id := range ids {
+		label := "la copia "
+		if id == c.Decision.CopyMetaFrom {
+			label = "l'originale "
+		}
+		out = append(out, label+photoLink(c, id))
+	}
+	return strings.Join(out, ", ")
+}
+
+// actionPhotos: tutte le foto coinvolte (tenuta prima, poi le cestinate).
+func actionPhotos(a store.Action, c store.CaseRec) []string {
+	if a.Kind == store.KindAlbumsCleanup {
+		var ids []string
+		for _, st := range a.Steps {
+			ids = append(ids, st.PhotoID)
+		}
+		return ids
+	}
+	d := c.Decision
+	ids := []string{targetPhoto(d)}
+	return append(ids, d.Trash...)
+}
+
+// actionText descrive l'azione linkando ogni foto coinvolta (titolo come
+// testo del link), su una sola riga.
+func actionText(a store.Action, c store.CaseRec) string {
+	if a.Status != "done" {
+		return describe(a.Status, c.Decision.Kind) + " " + links(c, actionPhotos(a, c))
+	}
+	if a.Kind == store.KindAlbumsCleanup {
+		return "sistemate negli album le foto cestinate " + links(c, actionPhotos(a, c))
+	}
+	d := c.Decision
+	switch d.Kind {
+	case decide.KeepCopyTrashOriginal:
+		txt := "tenuta la copia " + photoLink(c, targetPhoto(d))
+		switch len(d.Trash) {
+		case 0:
+		case 1:
+			txt += ", cestinato " + trashedList(c, d.Trash)
+		default:
+			txt += ", cestinati " + trashedList(c, d.Trash)
+		}
+		return txt
+	case decide.ReplaceOriginalTrashCopy:
+		txt := "sostituito il file dell'originale " + photoLink(c, d.ReplaceTarget) + " con la copia modificata"
+		switch len(d.Trash) {
+		case 0:
+		case 1:
+			txt += ", cestinata la copia " + links(c, d.Trash)
+		default:
+			txt += ", cestinate le copie " + links(c, d.Trash)
+		}
+		return txt
+	}
+	return describe(a.Status, d.Kind) + " " + links(c, actionPhotos(a, c))
 }
 
 func targetPhoto(d decide.Decision) string {
@@ -291,6 +392,26 @@ func (r *Report) Task(key, marker, text, cmd string) error {
 		return nil
 	}
 	return r.appendToday(fmt.Sprintf("- %s flickr-sync: %s\n\tflickr-sync:: %s\n\tcomando:: %s\n", marker, text, key, cmd))
+}
+
+// Retask: come Task, ma se il blocco aperto di key ha un testo diverso (es.
+// il conteggio dei casi da approvare) lo chiude (DONE, solo il marcatore) e
+// ne appende uno nuovo col testo aggiornato.
+func (r *Report) Retask(key, marker, text, cmd string) error {
+	f, err := r.find(key)
+	if err != nil {
+		return err
+	}
+	if f != nil && f.marker != "DONE" {
+		head := strings.TrimRight(f.lines[f.head], "\r\n")
+		m := headLine.FindStringSubmatchIndex(head)
+		if f.marker != marker || head[m[1]:] != "flickr-sync: "+text {
+			if err := r.Task(key, "DONE", "", ""); err != nil {
+				return err
+			}
+		}
+	}
+	return r.Task(key, marker, text, cmd)
 }
 
 // SwitchTo: se il blocco aperto di key ha un altro marcatore (es. TODO

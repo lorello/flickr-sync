@@ -426,7 +426,7 @@ func TestApproveExecutesInManual(t *testing.T) {
 		t.Fatalf("originale %+v", o)
 	}
 	j := h.journalToday()
-	if !strings.Contains(j, "- flickr-sync: tenuta la copia modificata e cestinato l'originale di ["+base+"](https://www.flickr.com/photos/lorello/200) (azione #a0001, undo: `flickr-sync undo a0001`)") {
+	if !strings.Contains(j, "- flickr-sync: tenuta la copia ["+base+"~2](https://www.flickr.com/photos/lorello/200), cestinato l'originale ["+base+"](https://www.flickr.com/photos/lorello/100) (azione #a0001, undo: `flickr-sync undo a0001`)") {
 		t.Fatalf("journal %q", j)
 	}
 	if len(h.notes) != 1 || h.notes[0] != "flickr-sync: 1 foto aggiornate su Flickr" {

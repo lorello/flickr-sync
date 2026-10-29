@@ -851,7 +851,9 @@ func (a *app) blockedByRunning(caseID string) error {
 	return nil
 }
 
-// approveTask: in manual un solo TODO "approve" con i casi pronti; DONE a zero.
+// approveTask: in manual un solo TODO "approve" con i casi pronti (se il
+// conteggio cambia, il vecchio blocco va DONE e se ne appende uno nuovo);
+// DONE a zero.
 func (a *app) approveTask() {
 	cs, err := a.st.Cases()
 	if err != nil {
@@ -867,7 +869,7 @@ func (a *app) approveTask() {
 	case n == 0:
 		err = a.rep.Task(approveKey, "DONE", "", "")
 	case a.st.Mode() == store.ModeManual:
-		err = a.rep.Task(approveKey, "TODO", fmt.Sprintf("%d casi pronti da approvare", n),
+		err = a.rep.Retask(approveKey, "TODO", fmt.Sprintf("%d casi pronti da approvare", n),
 			"`flickr-sync plan` / `flickr-sync approve --next 3`")
 	}
 	if err != nil {

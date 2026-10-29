@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"flickrsync/internal/decide"
+	"flickrsync/internal/flickr"
 	"flickrsync/internal/store"
 )
 
@@ -66,7 +67,7 @@ func TestJournalCreatesFile(t *testing.T) {
 	c := store.CaseRec{ID: base, Base: base, Decision: decide.Decision{Kind: decide.KeepCopyTrashOriginal, Keep: []string{"9"}}}
 	r.Done(store.Action{ID: "a0001", CaseID: base, Status: "done"}, c)
 	got := read(t, filepath.Join(dir, "2026_10_28.md"))
-	if !strings.HasPrefix(got, "- flickr-sync: tenuta la copia modificata e cestinato l'originale di ["+base+"](https://www.flickr.com/photos/lorello/9) (azione #a0001") || strings.Count(got, "\n") != 1 {
+	if !strings.HasPrefix(got, "- flickr-sync: tenuta la copia [9](https://www.flickr.com/photos/lorello/9) (azione #a0001") || strings.Count(got, "\n") != 1 {
 		t.Fatalf("%q", got)
 	}
 }
@@ -243,12 +244,83 @@ func TestTaskSkipsLogbookLines(t *testing.T) {
 	}
 }
 
+func liveCase() *decide.Case {
+	return &decide.Case{
+		Originals: []flickr.Snapshot{{ID: "100", Title: base}},
+		Copies:    map[int][]flickr.Snapshot{1: {{ID: "150", Title: base + "~1"}}, 2: {{ID: "200", Title: base + "~2"}}},
+	}
+}
+
+func TestJournalKeepCopyLinksEveryPhoto(t *testing.T) {
+	r, _, dir := setup(t)
+	c := store.CaseRec{ID: base, Base: base, Live: liveCase(), Decision: decide.Decision{Kind: decide.KeepCopyTrashOriginal,
+		Keep: []string{"200"}, Trash: []string{"100", "150"}, CopyMetaFrom: "100"}}
+	r.Done(store.Action{ID: "a0001", CaseID: base, Status: "done"}, c)
+	got := read(t, filepath.Join(dir, "2026_10_28.md"))
+	want := "- flickr-sync: tenuta la copia [" + base + "~2](https://www.flickr.com/photos/lorello/200), cestinati l'originale [" + base +
+		"](https://www.flickr.com/photos/lorello/100), la copia [" + base + "~1](https://www.flickr.com/photos/lorello/150)" +
+		" (azione #a0001, undo: `flickr-sync undo a0001`)\n"
+	if got != want {
+		t.Fatalf("got\n%q\nwant\n%q", got, want)
+	}
+}
+
+func TestJournalReplaceTrashCopyLinksBoth(t *testing.T) {
+	r, _, dir := setup(t)
+	c := store.CaseRec{ID: base, Base: base, Live: liveCase(), Decision: decide.Decision{Kind: decide.ReplaceOriginalTrashCopy,
+		ReplaceTarget: "100", Keep: []string{"100"}, Trash: []string{"200"}}}
+	r.Done(store.Action{ID: "a0002", CaseID: base, Status: "done"}, c)
+	got := read(t, filepath.Join(dir, "2026_10_28.md"))
+	want := "- flickr-sync: sostituito il file dell'originale [" + base + "](https://www.flickr.com/photos/lorello/100) con la copia modificata, cestinata la copia [" +
+		base + "~2](https://www.flickr.com/photos/lorello/200) (azione #a0002, undo: `flickr-sync undo a0002`)\n"
+	if got != want {
+		t.Fatalf("got\n%q\nwant\n%q", got, want)
+	}
+}
+
+func TestJournalUndoneLinksEveryPhoto(t *testing.T) {
+	r, _, dir := setup(t)
+	c := store.CaseRec{ID: base, Base: base, Live: liveCase(), Decision: decide.Decision{Kind: decide.KeepCopyTrashOriginal,
+		Keep: []string{"200"}, Trash: []string{"100"}, CopyMetaFrom: "100"}}
+	r.Done(store.Action{ID: "a0003", CaseID: base, Status: "undone"}, c)
+	got := read(t, filepath.Join(dir, "2026_10_28.md"))
+	want := "- flickr-sync: annullata l'azione su [" + base + "~2](https://www.flickr.com/photos/lorello/200), [" + base +
+		"](https://www.flickr.com/photos/lorello/100) (azione #a0003)\n"
+	if got != want {
+		t.Fatalf("got\n%q\nwant\n%q", got, want)
+	}
+}
+
 func TestJournalAlbumsCleanupLine(t *testing.T) {
 	r, _, dir := setup(t)
-	c := store.CaseRec{ID: base, Base: base, Decision: decide.Decision{Kind: decide.KeepCopyTrashOriginal, Keep: []string{"9"}}}
-	r.Done(store.Action{ID: "a0030", CaseID: base, Status: "done", Kind: store.KindAlbumsCleanup}, c)
+	c := store.CaseRec{ID: base, Base: base, Live: liveCase(), Decision: decide.Decision{Kind: decide.KeepCopyTrashOriginal, Keep: []string{"200"}}}
+	r.Done(store.Action{ID: "a0030", CaseID: base, Status: "done", Kind: store.KindAlbumsCleanup, Steps: []store.Step{
+		{Op: "remove_from_album", PhotoID: "100", Done: true}, {Op: "add_to_trash_album", PhotoID: "100", Done: true},
+		{Op: "add_to_trash_album", PhotoID: "150", Done: true}}}, c)
 	got := read(t, filepath.Join(dir, "2026_10_28.md"))
-	if !strings.HasPrefix(got, "- flickr-sync: tolte dagli album le foto cestinate di ["+base+"](https://www.flickr.com/photos/lorello/9) (azione #a0030, undo: `flickr-sync undo a0030`)") {
+	want := "- flickr-sync: sistemate negli album le foto cestinate [" + base + "](https://www.flickr.com/photos/lorello/100), [" + base +
+		"~1](https://www.flickr.com/photos/lorello/150) (azione #a0030, undo: `flickr-sync undo a0030`)\n"
+	if got != want {
+		t.Fatalf("got\n%q\nwant\n%q", got, want)
+	}
+}
+
+// The approve block text carries a count: when it changes the old block is
+// closed (marker only) and a fresh one appended; same text: nothing.
+func TestRetaskReplacesBlockWhenTextChanges(t *testing.T) {
+	r, _, dir := setup(t)
+	p := filepath.Join(dir, "2026_10_28.md")
+	if err := r.Retask("approve", "TODO", "26 casi pronti da approvare", "cmd"); err != nil {
+		t.Fatal(err)
+	}
+	r.Retask("approve", "TODO", "26 casi pronti da approvare", "cmd")
+	one := "- TODO flickr-sync: 26 casi pronti da approvare\n\tflickr-sync:: approve\n\tcomando:: cmd\n"
+	if got := read(t, p); got != one {
 		t.Fatalf("%q", got)
+	}
+	r.Retask("approve", "TODO", "3 casi pronti da approvare", "cmd")
+	want := strings.Replace(one, "TODO", "DONE", 1) + "- TODO flickr-sync: 3 casi pronti da approvare\n\tflickr-sync:: approve\n\tcomando:: cmd\n"
+	if got := read(t, p); got != want {
+		t.Fatalf("got\n%q\nwant\n%q", got, want)
 	}
 }

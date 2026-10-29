@@ -3,6 +3,7 @@ package main
 import (
 	"strings"
 	"testing"
+	"time"
 
 	"flickrsync/internal/decide"
 	"flickrsync/internal/store"
@@ -46,7 +47,7 @@ func TestAlbumsCleanupListThenYesThenUndo(t *testing.T) {
 		w[1] != "flickr.photosets.create 100 Cestino flickr-sync" {
 		t.Fatalf("writes %v\n%s", w, out)
 	}
-	if !strings.Contains(out, "a0002") || !strings.Contains(h.journalToday(), "tolte dagli album le foto cestinate di") {
+	if !strings.Contains(out, "a0002") || !strings.Contains(h.journalToday(), "sistemate negli album le foto cestinate") {
 		t.Fatalf("out %s journal %s", out, h.journalToday())
 	}
 	if c := h.caseRec(base); c.Status != "done" || c.ActionID != "a0001" {
@@ -84,5 +85,28 @@ func TestAlbumsCleanupListsTrashAlbumAdds(t *testing.T) {
 	out := h.mustRun("albums-cleanup")
 	if !strings.Contains(out, "a0001: aggiungo 100 all'album 'Cestino flickr-sync'") {
 		t.Fatalf("out %s", out)
+	}
+}
+
+// The aggregated approve block must not keep an old count: after approving
+// one of two cases the "2 casi" block is DONE and a "1 casi" TODO follows.
+func TestApproveBlockCountRefreshed(t *testing.T) {
+	h := newHarness(t)
+	h.row1()
+	b2 := "PXL_20260914_100000000.MP"
+	h.f.add(fphoto{ID: "110", Title: b2, Public: true})
+	h.f.add(fphoto{ID: "210", Title: b2 + "~2", Public: true})
+	h.file(b2+".jpg", []byte("orig2"), taken.Add(time.Hour))
+	h.file(b2+"~2.jpg", []byte("copy2"), t0.Add(-48*time.Hour))
+	h.mustRun("mode", "manual")
+	h.mustRun("scan")
+	if j := h.journalToday(); !strings.Contains(j, "- TODO flickr-sync: 2 casi pronti da approvare") {
+		t.Fatalf("journal %q", j)
+	}
+	h.mustRun("approve", base)
+	j := h.journalToday()
+	if !strings.Contains(j, "- DONE flickr-sync: 2 casi pronti da approvare") || !strings.Contains(j, "- TODO flickr-sync: 1 casi pronti da approvare") ||
+		strings.Contains(j, "- TODO flickr-sync: 2 casi") {
+		t.Fatalf("journal %q", j)
 	}
 }
