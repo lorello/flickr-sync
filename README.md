@@ -20,16 +20,17 @@ Regole aggiuntive:
 
 - Periodo di grazia: 24 ore dalla mtime del file locale (`wait`), sia quando la copia non è ancora su Flickr, sia quando una `~N` locale più recente non è ancora arrivata (con una `~N` più vecchia già su Flickr). Passate le 24 ore, nel secondo caso il caso va in `ask`.
 - Se né originale né copia sono su Flickr il caso è `nothing-yet` per 7 giorni (poi resta "nulla").
-- `ask` anche quando: un titolo è ambiguo (2+ foto con lo stesso titolo), una copia inferiore ha statistiche, la copia ha tag `guard:hidden`/`guard:review` e la sua privacy differisce da quella dell'originale, una foto già nel cestino ha un tag guard.
+- Stesso titolo (modifica "Salva" di Google Foto, ricaricata dall'app Flickr come foto nuova con lo stesso titolo): con esattamente 2 foto `X` e nessuna `~N` su Flickr, `scan` confronta l'md5 dell'originale di ognuna col file locale `X.jpg`; se ne combacia una sola, quella è la copia modificata e l'altra l'originale, e valgono le righe 1-4 (`show` mostra `titolo doppio: md5: ...`). Anche `decide keep-copy|replace-original` usa questa divisione.
+- `ask` anche quando: un titolo è ambiguo (2+ foto con lo stesso titolo non risolte via md5: nessuna o entrambe uguali al file locale, 3+ foto, copie `~N` presenti), una copia inferiore ha statistiche, la copia ha tag `guard:hidden`/`guard:review` e la sua privacy differisce da quella dell'originale, una foto già nel cestino ha un tag guard.
 - Le foto già nel cestino (tag `flickrsync:trash=` messo dal proprietario) sono ignorate.
-- Quando si tiene la copia, questa eredita dall'originale titolo (se scritto a mano), descrizione, tag, geo, persone, album non automatici e privacy.
+- Quando si tiene la copia, questa eredita dall'originale titolo (se scritto a mano), descrizione, tag, geo, persone, album non automatici e privacy. In ogni azione gli album non automatici di ogni foto cestinata passano alla foto che resta (riga 3: dalla copia all'originale).
 - Prima di eseguire un caso `pending` (`approve`, timer) l'esecutore rifà la ricerca per titolo e rilegge tutte le foto: una copia caricata dopo lo scan entra nel caso e, se cambia la decisione, il caso va in `ask` senza scrivere nulla.
 - Se c'è una copia ma nessun originale su Flickr basta la presenza (riga 6 o `nothing-yet`): le foto non vengono lette (`show` le segna `non letta`).
 - A parità di `~N` (stesso file in due cartelle, es. `Camera/` e radice) vale il file con mtime più recente, poi il path lessicograficamente ultimo.
 
-Persone taggate e album di caricamento automatico ("Auto caricamento", "Auto Upload") non contano come statistiche: li imposta il proprietario o l'app. Per cambiare l'elenco degli album automatici: `FLICKRSYNC_AUTO_ALBUMS="Titolo 1,Titolo 2"`.
+Persone taggate e album (automatici o no) non contano come statistiche: li imposta il proprietario o l'app, e gli album non automatici si copiano sulla foto che resta. `purge` però non cancella una foto ancora in un album non automatico (`esclusa: ... (ancora in un album)`). Album automatici ("Auto caricamento", "Auto Upload"), non copiati: per cambiarne l'elenco `FLICKRSYNC_AUTO_ALBUMS="Titolo 1,Titolo 2"`.
 
-Le statistiche (views, preferiti, commenti, note, album, gruppi) sono rilette dal vivo prima di ogni passo distruttivo. Il cestino è una foto privata con tag `flickrsync:trash=YYYY-MM-DD`; non si cancella mai se non con `purge`.
+Le statistiche (views, preferiti, commenti, note, gruppi) sono rilette dal vivo prima di ogni passo distruttivo. Il cestino è una foto privata con tag `flickrsync:trash=YYYY-MM-DD`; non si cancella mai se non con `purge`.
 
 ## Comandi
 

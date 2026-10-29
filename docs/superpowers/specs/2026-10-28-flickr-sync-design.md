@@ -72,11 +72,14 @@ Due modi di salvare nell'editor di Google Foto, entrambi da gestire:
 ## Regola dura
 
 **Mai buttare via contenuto pubblicato con statistiche non zero.** "Statistiche" = viste,
-preferiti, commenti, appartenenza a gruppi o ad album **non automatici**, note. Se un'azione
-le farebbe perdere, l'agente non agisce e chiede. Non contano come statistiche (decisione
-utente 2026-10-29): le persone taggate e l'album di caricamento automatico dell'app
-("Auto caricamento", "Auto Upload"; elenco modificabile con `FLICKRSYNC_AUTO_ALBUMS`,
-titoli separati da virgola), perché li imposta il proprietario o l'app stessa.
+preferiti, commenti, appartenenza a gruppi, note. Se un'azione le farebbe perdere,
+l'agente non agisce e chiede. Non contano come statistiche (decisioni utente 2026-10-29):
+le persone taggate e gli album, automatici o no, perché li imposta il proprietario o l'app
+stessa. **Gli album si copiano, non contano**: prima di cestinare una foto, i suoi album
+non automatici vengono aggiunti alla foto che resta (album automatici: "Auto caricamento",
+"Auto Upload"; elenco modificabile con `FLICKRSYNC_AUTO_ALBUMS`, titoli separati da virgola;
+li riempie già l'app). `purge` rifiuta comunque una foto ancora in un album non automatico
+("ancora in un album"): cancellarla la toglierebbe dall'album.
 
 Le statistiche si **rileggono dal vivo** subito prima di ogni azione distruttiva
 (replace o cancellazione), mai da dati vecchi della scansione.
@@ -118,13 +121,27 @@ copiano dall'originale alla copia (decisione dell'utente):
 - tag (unione con quelli della copia);
 - geo;
 - persone taggate;
-- album non automatici dell'originale a cui la copia non appartiene (decisione utente 2026-10-29);
+- album non automatici dell'originale (e delle copie inferiori cestinate) a cui la copia non
+  appartiene (decisione utente 2026-10-29); con il replace e il cestino della copia (riga 3)
+  sono gli album della copia a passare all'originale;
 - **privacy: la copia prende la privacy dell'originale.**
 
 Eccezione: se la copia è stata resa privata da flickr-guard, non la si rende pubblica;
 il caso va in coda "chiedi". *Scelta dell'autore del design*, per non annullare una
 decisione di guard. Tutto ciò che si copia viene salvato prima nel registro azioni, così
 l'undo rimette la copia com'era.
+
+**Stesso titolo: modifica "Salva" di Google Foto** (decisione utente 2026-10-29, palestra).
+Una modifica sul posto in Google Foto riscrive `X.jpg`; l'app Flickr la ricarica come foto
+NUOVA con lo stesso titolo `X`. Con esattamente 2 foto `X` (non cestinate), nessuna copia
+`~N` su Flickr ed evento sul file locale originale (non una `~N`), il CLI scarica
+l'originale di entrambe e ne confronta l'md5 con quello del file locale: se ne combacia
+esattamente una, quella è la "copia" (modificata) e l'altra l'"originale", e si applicano
+le righe 1-4 (il titolo, uguale, non si copia; il replace usa il file locale, che ha gli
+stessi byte della copia). Con 0 o 2 corrispondenze, o 3+ foto con lo stesso titolo (md5 non
+confrontato), resta "chiedi" (titolo ambiguo, il motivo cita l'esito md5). L'md5 si calcola
+solo per questi casi; `decide.Decide` resta puro (riceve `Case.DupCopyID`, salvato nel caso,
+così la ri-decisione dal vivo dell'esecutore riproduce la stessa divisione).
 
 Con più copie (`~2`, `~3`): conta la più recente come versione modificata; le altre copie
 seguono la stessa regola (cestinabili solo se a zero, altrimenti chiedi). *Scelta
@@ -142,8 +159,9 @@ dell'autore del design.*
   dell'autore del design*: l'utente ha chiesto di poter "tornare sempre indietro", e su
   Flickr una cancellazione non si annulla.
 - Foto già privata da cestinare (es. nascosta da guard): il cestino è il solo tag. `purge`
-  mostra sempre l'elenco e chiede conferma; le foto con tracce di guard (tag/stato)
-  vengono escluse da `purge` e segnalate. *Scelta dell'autore del design.*
+  mostra sempre l'elenco e chiede conferma; le foto con tracce di guard (tag/stato),
+  con statistiche o ancora in un album non automatico vengono escluse da `purge` e
+  segnalate. *Scelta dell'autore del design.*
 - **Registro azioni** locale, append-only: ogni azione ha un id, cosa ha fatto, perché
   (riga della tabella), stato prima/dopo. `undo <id>` la annulla.
 - Backup e registro vivono in locale su eboshi (es. `~/.local/share/flickr-sync/`), mai in
