@@ -26,9 +26,10 @@ const (
 	dirPerm  = 0o700
 	filePerm = 0o600
 
-	ModeDryRun = "dry-run"
-	ModeManual = "manual"
-	ModeAuto   = "auto"
+	ModeDryRun        = "dry-run"
+	ModeManual        = "manual"
+	ModeAuto          = "auto"
+	KindAlbumsCleanup = "albums-cleanup"
 )
 
 // CaseRec e' lo stato di un caso (uno per foto base; ID == Base).
@@ -63,6 +64,7 @@ type Action struct {
 	Status     string
 	At         time.Time
 	MotionNote bool
+	Kind       string `json:",omitempty"`
 }
 
 // Store gestisce i file di stato. Sicuro per uso concorrente nel processo.

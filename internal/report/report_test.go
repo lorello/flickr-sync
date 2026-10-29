@@ -242,3 +242,13 @@ func TestTaskSkipsLogbookLines(t *testing.T) {
 		t.Fatalf("%q", got)
 	}
 }
+
+func TestJournalAlbumsCleanupLine(t *testing.T) {
+	r, _, dir := setup(t)
+	c := store.CaseRec{ID: base, Base: base, Decision: decide.Decision{Kind: decide.KeepCopyTrashOriginal, Keep: []string{"9"}}}
+	r.Done(store.Action{ID: "a0030", CaseID: base, Status: "done", Kind: store.KindAlbumsCleanup}, c)
+	got := read(t, filepath.Join(dir, "2026_10_28.md"))
+	if !strings.HasPrefix(got, "- flickr-sync: tolte dagli album le foto cestinate di ["+base+"](https://www.flickr.com/photos/lorello/9) (azione #a0030, undo: `flickr-sync undo a0030`)") {
+		t.Fatalf("%q", got)
+	}
+}

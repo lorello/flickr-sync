@@ -579,7 +579,8 @@ func (r *run) keepCopy(caseBase string, d decide.Decision) error {
 
 	// Album non automatici dell'originale e delle copie inferiori da cestinare
 	// (decisione utente 2026-10-29): quelli automatici li riempie gia' l'app.
-	if err := r.copyAlbums(cp, d.Trash); err != nil {
+	member, err := r.copyAlbums(cp, d.Trash)
+	if err != nil {
 		return err
 	}
 
@@ -590,8 +591,33 @@ func (r *run) keepCopy(caseBase string, d decide.Decision) error {
 		}
 	}
 
-	for _, id := range d.Trash {
+	return r.leaveAndTrash(d.Trash, member)
+}
+
+// leaveAndTrash: per ogni foto da cestinare, prima la toglie dagli album non
+// automatici in cui la foto che resta e' ora presente (member), poi la
+// cestina (decisione utente 2026-10-29: nell'album resta una sola foto).
+func (r *run) leaveAndTrash(ids []string, member map[string]bool) error {
+	for _, id := range ids {
+		if err := r.leaveAlbums(id, member); err != nil {
+			return err
+		}
 		if err := r.trash(id); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// leaveAlbums toglie id dagli album non automatici in cui e' presente anche
+// la foto che resta (member). Mai da un album dove la foto che resta non c'e'
+// (l'immagine sparirebbe dall'album); gli album automatici non si toccano.
+func (r *run) leaveAlbums(id string, member map[string]bool) error {
+	ctx, F := r.ctx, r.e.F
+	for _, a := range removalsIn(r.snaps[id], member, F.IsAutoAlbum) {
+		a := a
+		if err := r.step("remove_from_album", id, albumVal{AlbumID: a.ID, Title: a.Title}, nil,
+			func() error { return F.RemoveFromAlbum(ctx, a.ID, id) }); err != nil {
 			return err
 		}
 	}
@@ -600,8 +626,9 @@ func (r *run) keepCopy(caseBase string, d decide.Decision) error {
 
 // copyAlbums aggiunge a keep gli album non automatici delle foto fromIDs
 // (quelle da cestinare): gli album non sono statistiche, si copiano sulla
-// foto che resta. Snapshot da r.snaps (letti da refresh).
-func (r *run) copyAlbums(keep flickr.Snapshot, fromIDs []string) error {
+// foto che resta. Snapshot da r.snaps (letti da refresh). Ritorna gli album
+// in cui keep e' ora presente (gia' prima o aggiunta qui).
+func (r *run) copyAlbums(keep flickr.Snapshot, fromIDs []string) (map[string]bool, error) {
 	ctx, F := r.ctx, r.e.F
 	inAlbum := map[string]bool{}
 	for _, a := range keep.Albums {
@@ -616,11 +643,11 @@ func (r *run) copyAlbums(keep flickr.Snapshot, fromIDs []string) error {
 			a := a
 			if err := r.step("add_to_album", keep.ID, nil, albumVal{AlbumID: a.ID, Title: a.Title},
 				func() error { return F.AddToAlbum(ctx, a.ID, keep.ID) }); err != nil {
-				return err
+				return nil, err
 			}
 		}
 	}
-	return nil
+	return inAlbum, nil
 }
 
 // trash: statistiche rilette subito prima; privata + tag. Se il tag fallisce
@@ -673,15 +700,11 @@ func (r *run) replaceTrashCopy(caseBase string, live decide.Case, d decide.Decis
 	if err != nil {
 		return fmt.Errorf("rilettura %s prima degli album: %w", d.ReplaceTarget, err)
 	}
-	if err := r.copyAlbums(keep, d.Trash); err != nil {
+	member, err := r.copyAlbums(keep, d.Trash)
+	if err != nil {
 		return err
 	}
-	for _, id := range d.Trash {
-		if err := r.trash(id); err != nil {
-			return err
-		}
-	}
-	return nil
+	return r.leaveAndTrash(d.Trash, member)
 }
 
 // replace: backup (file + meta.json) poi Replace col file locale, poi
@@ -889,6 +912,18 @@ func (e *Executor) Undo(ctx context.Context, actionID string) (store.Action, err
 	if err := e.S.AppendAction(a); err != nil {
 		uerr = errors.Join(uerr, fmt.Errorf("log azioni: %w", err))
 	}
+	if a.Kind == store.KindAlbumsCleanup {
+		// azione di albums-cleanup: il caso resta com'e' (stato e ActionID
+		// sono quelli dell'azione che ha cestinato)
+		c, _, err := e.caseOf(a.CaseID)
+		if err != nil {
+			return a, errors.Join(uerr, err)
+		}
+		if e.R != nil {
+			e.R.Done(a, c)
+		}
+		return a, uerr
+	}
 	cs, err := e.S.Cases()
 	if err != nil {
 		return a, errors.Join(uerr, err)
@@ -1053,6 +1088,21 @@ func (e *Executor) inverse(ctx context.Context, st store.Step) error {
 			}
 		}
 		return nil
+	case "remove_from_album":
+		var a albumVal
+		if err := json.Unmarshal(st.Before, &a); err != nil {
+			return err
+		}
+		s, err := F.Snapshot(ctx, id)
+		if err != nil {
+			return err
+		}
+		for _, x := range s.Albums {
+			if x.ID == a.AlbumID {
+				return nil // gia' nell'album
+			}
+		}
+		return F.AddToAlbum(ctx, a.AlbumID, id)
 	case "set_perms":
 		p, err := decodePerms(st.Before)
 		if err != nil {

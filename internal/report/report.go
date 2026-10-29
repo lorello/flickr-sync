@@ -107,6 +107,9 @@ func (r *Report) Done(a store.Action, c store.CaseRec) {
 		link += "(" + PhotoURL(photo) + ")"
 	}
 	desc := describe(a.Status, c.Decision.Kind)
+	if a.Kind == store.KindAlbumsCleanup && a.Status == "done" {
+		desc = "tolte dagli album le foto cestinate di"
+	}
 	line := fmt.Sprintf("- flickr-sync: %s %s (azione #%s", desc, link, a.ID)
 	if a.Status != "undone" {
 		line += fmt.Sprintf(", undo: `flickr-sync undo %s`", a.ID)

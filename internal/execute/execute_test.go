@@ -1026,7 +1026,9 @@ func TestUndoAddToAlbumIdempotent(t *testing.T) {
 	if _, err := v.e.Undo(context.Background(), a.ID); err != nil {
 		t.Fatal(err)
 	}
-	if strings.Contains(strings.Join(v.f.writes(), "|"), "RemoveFromAlbum") {
+	// execute itself removes the trashed original ("RemoveFromAlbum s2o"):
+	// undo must not try to remove the copy from s2 again.
+	if strings.Contains(strings.Join(v.f.writes(), "|"), "RemoveFromAlbum s2c") {
 		t.Fatalf("must not remove: %v", v.f.writes())
 	}
 }
