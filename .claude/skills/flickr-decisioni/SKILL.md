@@ -11,11 +11,13 @@ Binario: `~/bin/flickr-sync`. Serve che i secret siano caricati (`personal-secre
 
 - **Mai** scaricare o aprire immagini (né URL né file locali): l'utente guarda dai link. Si legge solo l'output testuale della CLI.
 - Proattivamente solo comandi di lettura: `status`, `pending`, `plan`, `show <caso>`, `log`.
-- `decide`, `approve`, `undo`, `retry`, `mode`, `purge` solo su richiesta esplicita dell'utente, mai di iniziativa. Unica eccezione: `retry <caso>` su un caso `ask` vecchio (sotto), che rilegge Flickr ma non vi scrive — mai però su casi con `dopo annullamento: sì` o con un'azione `partial`/`running`/`undoing`/`undo_partial`: lì `retry` toglie una protezione e va chiesto all'utente.
+- `decide`, `approve`, `undo`, `retry`, `mode`, `purge`, `albums-cleanup --yes` solo su richiesta esplicita dell'utente, mai di iniziativa. Unica eccezione: `retry <caso>` su un caso `ask` vecchio (sotto), che rilegge Flickr ma non vi scrive — mai però su casi con `dopo annullamento: sì` o con un'azione `partial`/`running`/`undoing`/`undo_partial`: lì `retry` toglie una protezione e va chiesto all'utente.
 - `approve` e `decide` (tranne `skip`) funzionano solo in modalità `manual` o `auto`: in `dry-run` vengono rifiutati. Il cambio di modalità lo decide l'utente.
-- `decide <caso> keep-copy|replace-original` **può cestinare una foto che ha statistiche** (a differenza della tabella automatica). Prima di lanciarlo, elencare all'utente le statistiche (viste, preferiti, commenti, note, gruppi; persone e album sono mostrati ma non contano: gli album non automatici vengono copiati sulla foto che resta) di ogni foto che finirebbe nel cestino, presi da `show`, e chiedere una conferma esplicita per quel caso.
+- `decide <caso> keep-copy|replace-original` **può cestinare una foto che ha statistiche** (a differenza della tabella automatica). Prima di lanciarlo, elencare all'utente le statistiche (viste, preferiti, commenti, note, gruppi; persone e album sono mostrati ma non contano: gli album non automatici vengono copiati sulla foto che resta, e la foto cestinata esce da quelli in cui ora c'è la foto che resta) di ogni foto che finirebbe nel cestino, presi da `show`, e chiedere una conferma esplicita per quel caso.
 - Undo dal più recente al più vecchio: per un caso con più azioni si annulla prima l'ultima (`flickr-sync log` per gli id); la CLI rifiuta un undo fuori ordine.
 - Dopo ogni comando di scrittura mostrare `flickr-sync log 5`.
+- Ogni foto cestinata finisce anche nell'album privato "Cestino flickr-sync" (passo `add_to_trash_album`, annullato dall'undo). L'album conta come automatico: non è una statistica, non si copia, non blocca `purge`.
+- `albums-cleanup` (senza `--yes`, solo lettura ma prende il lock; rifiutato in `dry-run`) elenca, per le azioni già eseguite, le foto cestinate da togliere dagli album dove c'è la foto che resta (`a0012: tolgo … da '…'`) e da mettere nell'album cestino. Con `--yes` (solo su richiesta) crea un'azione nuova per caso, annullabile: è la più recente del caso, quindi va annullata prima dell'azione originale.
 
 ## Flusso
 

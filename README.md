@@ -23,14 +23,16 @@ Regole aggiuntive:
 - Stesso titolo (modifica "Salva" di Google Foto, ricaricata dall'app Flickr come foto nuova con lo stesso titolo): con esattamente 2 foto `X` e nessuna `~N` su Flickr, `scan` confronta l'md5 dell'originale di ognuna col file locale `X.jpg`; se ne combacia una sola, quella è la copia modificata e l'altra l'originale, e valgono le righe 1-4 (`show` mostra `titolo doppio: md5: ...`). Anche `decide keep-copy|replace-original` usa questa divisione.
 - `ask` anche quando: un titolo è ambiguo (2+ foto con lo stesso titolo non risolte via md5: nessuna o entrambe uguali al file locale, 3+ foto, copie `~N` presenti), una copia inferiore ha statistiche, la copia ha tag `guard:hidden`/`guard:review` e la sua privacy differisce da quella dell'originale, una foto già nel cestino ha un tag guard.
 - Le foto già nel cestino (tag `flickrsync:trash=` messo dal proprietario) sono ignorate.
-- Quando si tiene la copia, questa eredita dall'originale titolo (se scritto a mano), descrizione, tag, geo, persone, album non automatici e privacy. In ogni azione gli album non automatici di ogni foto cestinata passano alla foto che resta (riga 3: dalla copia all'originale).
+- Quando si tiene la copia, questa eredita dall'originale titolo (se scritto a mano), descrizione, tag, geo, persone, album non automatici e privacy. In ogni azione gli album non automatici di ogni foto cestinata passano alla foto che resta (riga 3: dalla copia all'originale); subito prima del cestino la foto cestinata esce (passo `remove_from_album`) da ogni album non automatico in cui ora c'è la foto che resta, così nell'album resta una sola immagine. Mai da un album dove la foto che resta non c'è; gli album automatici non si toccano. L'undo la rimette negli album (`photosets.addPhoto`: torna in fondo all'ordine dell'album).
 - Prima di eseguire un caso `pending` (`approve`, timer) l'esecutore rifà la ricerca per titolo e rilegge tutte le foto: una copia caricata dopo lo scan entra nel caso e, se cambia la decisione, il caso va in `ask` senza scrivere nulla.
 - Se c'è una copia ma nessun originale su Flickr basta la presenza (riga 6 o `nothing-yet`): le foto non vengono lette (`show` le segna `non letta`).
 - A parità di `~N` (stesso file in due cartelle, es. `Camera/` e radice) vale il file con mtime più recente, poi il path lessicograficamente ultimo.
 
-Persone taggate e album (automatici o no) non contano come statistiche: li imposta il proprietario o l'app, e gli album non automatici si copiano sulla foto che resta. `purge` però non cancella una foto ancora in un album non automatico (`esclusa: ... (ancora in un album)`). Album automatici ("Auto caricamento", "Auto Upload"), non copiati: per cambiarne l'elenco `FLICKRSYNC_AUTO_ALBUMS="Titolo 1,Titolo 2"`.
+Persone taggate e album (automatici o no) non contano come statistiche: li imposta il proprietario o l'app, e gli album non automatici si copiano sulla foto che resta. `purge` però non cancella una foto ancora in un album non automatico (`esclusa: ... (ancora in un album)`). Album automatici ("Auto caricamento", "Auto Upload"), non copiati: per cambiarne l'elenco `FLICKRSYNC_AUTO_ALBUMS="Titolo 1,Titolo 2"`. L'album "Cestino flickr-sync" conta sempre come automatico, qualunque sia l'elenco.
 
 Le statistiche (views, preferiti, commenti, note, gruppi) sono rilette dal vivo prima di ogni passo distruttivo. Il cestino è una foto privata con tag `flickrsync:trash=YYYY-MM-DD`; non si cancella mai se non con `purge`.
+
+Ogni foto cestinata entra anche nell'album **"Cestino flickr-sync"** (passo `add_to_trash_album`, dopo il passo `trash`; nessun tag in più), per vederle tutte insieme su Flickr. L'id dell'album sta in `trash-album.json` nella cartella di stato ed è verificato con `photosets.getInfo`; se manca o l'album non esiste più, lo si cerca per titolo fra gli album dell'utente (`photosets.getList`) e solo se non c'è lo si crea (`photosets.create`) con la foto cestinata come copertina. L'album non conta come album per statistiche, copia/rimozione degli album né `purge`; è privato di fatto perché contiene solo foto private. L'undo toglie la foto dall'album; la creazione dell'album non si annulla (resta, magari vuoto: Flickr lo cancella se se ne toglie l'ultima foto, e allora al cestino successivo lo si ricrea).
 
 ## Comandi
 
@@ -44,6 +46,7 @@ flickr-sync [--root DIR] [--source DIR] [--journal-dir DIR] <comando>
   undo <azione>          retry <caso>          log [N]
   mode [dry-run|manual|auto]
   purge [--older-than 30d] [--yes]
+  albums-cleanup [--yes]
   status
 ```
 
@@ -73,9 +76,21 @@ La chiave API è condivisa con flickr-motion-scanner (limite Flickr ~3600 chiama
 - **Processo ucciso a metà** (azione rimasta `running`): `approve` e `decide` rifiutano il caso; `undo <id>` la annulla, `retry <caso>` la chiude come `partial` e rivaluta il caso.
 - **Privacy e permessi**: ogni `setPerms` (cestino, privacy ereditata dalla copia, undo) ripassa `perm_comment`/`perm_addmeta` letti dalla foto, che quindi non cambiano; i valori sono salvati nel log per l'undo. Solo se Flickr non li riporta si usano 3 (commenti: tutti) e 2 (metadati: contatti).
 
+## albums-cleanup (azioni già eseguite)
+
+Le azioni eseguite prima del passo `remove_from_album` hanno lasciato le foto cestinate negli album dove è stata aggiunta la foto che resta, e fuori dall'album cestino. `flickr-sync albums-cleanup` (prende il lock; rifiutato in `dry-run`) rilegge da Flickr, per ogni azione `done` del log (non `undone`/`partial`), la foto che il caso tiene (`Keep` o `ReplaceTarget` della decisione) e ogni foto cestinata da quell'azione, ed elenca cosa farebbe: `a0012: tolgo 551... da 'the joy of dressing'` (stessa regola: solo album non automatici in cui c'è la foto che resta) e `a0012: aggiungo 551... all'album 'Cestino flickr-sync'` (solo foto ancora nel cestino). Con `--yes` lo esegue: le scritture di ogni caso sono **una nuova azione** (passi `remove_from_album` e `add_to_trash_album`, riga DONE nel journal) annullabile con `undo`. Il caso resta `done` con lo stesso `ActionID`; per la regola dell'ordine l'azione di pulizia è ora la più recente del caso, quindi per annullare l'azione originale va annullata prima quella di pulizia. Rilanciarlo non rifà nulla di già fatto.
+
+## Journal
+
+Ogni azione conclusa scrive una riga con il link (titolo della foto come testo) a ogni foto coinvolta, es. `- flickr-sync: tenuta la copia [PXL_…~2](…/200), cestinato l'originale [PXL_…](…/100) (azione #a0001, undo: …)`; per la riga 3 l'originale sostituito e la copia cestinata, per `albums-cleanup` le foto spostate. Il blocco `TODO` "N casi pronti da approvare" quando il numero cambia viene chiuso (`DONE`) e sostituito da un blocco nuovo col numero aggiornato.
+
+## Download e upload
+
+Il download degli originali (backup prima di ogni replace) e l'upload del replace hanno un timeout di 5 minuti (client HTTP separato); le chiamate REST restano a 30 secondi.
+
 ## Purge
 
-`purge` elenca le foto nel cestino più vecchie di 30 giorni; con `--yes` le cancella. Esclude (e segnala) le foto con tag guard, con statistiche, e quelle tornate visibili (pubbliche, amici o famiglia: "di nuovo visibile"). Serve un token con permessi `delete` (quello attuale è solo `write`).
+`purge` elenca le foto nel cestino più vecchie di 30 giorni; con `--yes` le cancella. Esclude (e segnala) le foto con tag guard, con statistiche, ancora in un album non automatico (l'album cestino non conta), e quelle tornate visibili (pubbliche, amici o famiglia: "di nuovo visibile"). Serve un token con permessi `delete` (quello attuale è solo `write`).
 
 ## Installazione
 
