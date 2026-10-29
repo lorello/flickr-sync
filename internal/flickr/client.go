@@ -44,6 +44,13 @@ const (
 	nonceAlphabet            = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789"
 )
 
+// Timeout HTTP (variabili per i test): restTimeout per le chiamate REST,
+// transferTimeout per download dei file e upload/replace (originali grandi).
+var (
+	restTimeout     = 30 * time.Second
+	transferTimeout = 5 * time.Minute
+)
+
 // APIError e' un errore applicativo restituito da Flickr (stat != ok).
 type APIError struct {
 	Code    int
@@ -121,7 +128,8 @@ type Config struct {
 type Client struct {
 	baseURL, uploadURL              string
 	key, secret, token, tokenSecret string
-	http                            *http.Client
+	http                            *http.Client // REST (restTimeout)
+	transfer                        *http.Client // download/upload (transferTimeout)
 	sleep                           func(time.Duration)
 	now                             func() time.Time
 
@@ -133,9 +141,11 @@ type Client struct {
 
 // New costruisce un Client da una Config esplicita.
 func New(cfg Config) *Client {
-	hc := cfg.HTTPClient
+	// HTTPClient esplicito: usato per tutto (il chiamante sceglie i timeout).
+	hc, tc := cfg.HTTPClient, cfg.HTTPClient
 	if hc == nil {
-		hc = &http.Client{Timeout: 30 * time.Second}
+		hc = &http.Client{Timeout: restTimeout}
+		tc = &http.Client{Timeout: transferTimeout}
 	}
 	base := strings.TrimRight(cfg.BaseURL, "/")
 	if base == "" {
@@ -148,7 +158,7 @@ func New(cfg Config) *Client {
 	return &Client{
 		baseURL: base, uploadURL: up, key: cfg.APIKey, secret: cfg.APISecret,
 		token: cfg.Token, tokenSecret: cfg.TokenSecret,
-		http: hc, sleep: time.Sleep, now: time.Now, minInterval: cfg.MinInterval,
+		http: hc, transfer: tc, sleep: time.Sleep, now: time.Now, minInterval: cfg.MinInterval,
 		autoAlbums: cfg.AutoAlbums,
 	}
 }
@@ -406,7 +416,7 @@ func (c *Client) download(ctx context.Context, src string) ([]byte, error) {
 		return nil, stripURL(err)
 	}
 	req.Header.Set("User-Agent", UserAgent)
-	resp, err := c.http.Do(req)
+	resp, err := c.transfer.Do(req)
 	if err != nil {
 		if ctx.Err() != nil {
 			return nil, ctx.Err()

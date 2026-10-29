@@ -43,7 +43,7 @@ type fphoto struct {
 	Public          bool
 	Views, Faves    int
 	Tags            []ftag
-	Posted          int64 // 0 = 1757780000
+	Posted          int64    // 0 = 1757780000
 	Albums          []string // id album; titolo = albumTitles[id] (o l'id)
 }
 

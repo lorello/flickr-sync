@@ -14,8 +14,7 @@ import (
 )
 
 const (
-	replacePath   = "/services/replace/"
-	uploadTimeout = 5 * time.Minute
+	replacePath = "/services/replace/"
 )
 
 func b01(b bool) string {
@@ -31,7 +30,8 @@ func b01(b bool) string {
 // "photo" e' esclusa. I parametri oauth_* viaggiano come campi del form (non
 // nell'header Authorization). Nessun retry: un replace non va ripetuto alla
 // cieca. Risposta XML <rsp stat="ok"> oppure <rsp stat="fail"><err .../>.
-// Timeout di upload 5 minuti (separato dai 30s del client REST). ATTENZIONE:
+// Timeout di upload transferTimeout (5 minuti, client HTTP separato dai 30s
+// del client REST: prima il client REST da 30s limitava anche l'upload). ATTENZIONE:
 // un timeout o un errore di rete NON significa che la foto non sia stata
 // sostituita; il chiamante deve rileggere lo stato prima di riprovare.
 func (c *Client) Replace(ctx context.Context, id string, jpeg []byte) error {
@@ -39,7 +39,7 @@ func (c *Client) Replace(ctx context.Context, id string, jpeg []byte) error {
 }
 
 func (c *Client) replace(ctx context.Context, id string, jpeg []byte) error {
-	ctx, cancel := context.WithTimeout(ctx, uploadTimeout)
+	ctx, cancel := context.WithTimeout(ctx, transferTimeout)
 	defer cancel()
 	fields := map[string]string{
 		"oauth_nonce":            nonce(32),
@@ -77,7 +77,7 @@ func (c *Client) replace(ctx context.Context, id string, jpeg []byte) error {
 	}
 	req.Header.Set("Content-Type", mw.FormDataContentType())
 	req.Header.Set("User-Agent", UserAgent)
-	resp, err := c.http.Do(req)
+	resp, err := c.transfer.Do(req)
 	if err != nil {
 		if ctx.Err() != nil {
 			return ctx.Err()
