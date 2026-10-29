@@ -302,6 +302,7 @@ func (c *Client) callOnce(ctx context.Context, method string, params map[string]
 	if err != nil {
 		return nil, stripURL(err)
 	}
+	req.Header.Set("User-Agent", UserAgent)
 	resp, err := c.http.Do(req)
 	if err != nil {
 		if ctx.Err() != nil {
@@ -404,6 +405,7 @@ func (c *Client) download(ctx context.Context, src string) ([]byte, error) {
 	if err != nil {
 		return nil, stripURL(err)
 	}
+	req.Header.Set("User-Agent", UserAgent)
 	resp, err := c.http.Do(req)
 	if err != nil {
 		if ctx.Err() != nil {
@@ -424,3 +426,7 @@ func (c *Client) download(ctx context.Context, src string) ([]byte, error) {
 	}
 	return b, nil
 }
+
+// UserAgent e' inviato su ogni richiesta: la CDN (live.staticflickr.com)
+// risponde 502 allo User-Agent di default di Go.
+const UserAgent = "flickr-sync/1.0 (+https://www.flickr.com/people/lorello)"

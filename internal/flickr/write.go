@@ -76,6 +76,7 @@ func (c *Client) replace(ctx context.Context, id string, jpeg []byte) error {
 		return stripURL(err)
 	}
 	req.Header.Set("Content-Type", mw.FormDataContentType())
+	req.Header.Set("User-Agent", UserAgent)
 	resp, err := c.http.Do(req)
 	if err != nil {
 		if ctx.Err() != nil {
