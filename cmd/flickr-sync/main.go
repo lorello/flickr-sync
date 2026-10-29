@@ -63,7 +63,8 @@ comandi:
   mode [dry-run|manual|auto]            mostra o imposta la modalità
   purge [--older-than 30d] [--yes]      elenca (o cancella) le foto nel cestino
   albums-cleanup [--yes]                elenca (o esegue) le foto cestinate da togliere
-                                        dagli album della foto che resta (azioni già fatte)
+                                        dagli album della foto che resta e da mettere
+                                        nell'album "Cestino flickr-sync" (azioni già fatte)
   status                                modalità, conteggi, permessi del token
 `
 
@@ -1600,16 +1601,26 @@ func (a *app) cmdAlbumsCleanup(ctx context.Context, args []string) error {
 		cases[r.CaseID] = true
 		a.out("%s: %s %s da '%s' (resta %s, caso %s)", r.ActionID, verb, r.PhotoID, r.Album.Title, r.KeptID, r.CaseID)
 	}
+	verb = "aggiungo"
+	if *yes {
+		verb = "aggiunta"
+	}
+	for _, r := range res.TrashAdds {
+		cases[r.CaseID] = true
+		a.out("%s: %s %s all'album '%s' (caso %s)", r.ActionID, verb, r.PhotoID, r.Album.Title, r.CaseID)
+	}
 	for _, x := range res.Actions {
 		a.out("%s  %s  %s  (undo: `flickr-sync undo %s`)", x.ID, x.CaseID, x.Status, x.ID)
 	}
 	switch {
-	case len(res.Removals) == 0:
-		a.out("nessuna foto cestinata da togliere dagli album")
+	case len(res.Removals)+len(res.TrashAdds) == 0:
+		a.out("nessuna foto cestinata da sistemare negli album")
 	case *yes:
-		a.out("%d rimozioni in %d casi, %d azioni registrate", len(res.Removals), len(cases), len(res.Actions))
+		a.out("%d rimozioni e %d aggiunte al cestino in %d casi, %d azioni registrate",
+			len(res.Removals), len(res.TrashAdds), len(cases), len(res.Actions))
 	default:
-		a.out("%d rimozioni in %d casi: rilanciare con --yes per eseguirle", len(res.Removals), len(cases))
+		a.out("%d rimozioni e %d aggiunte al cestino in %d casi: rilanciare con --yes per eseguirle",
+			len(res.Removals), len(res.TrashAdds), len(cases))
 	}
 	return err
 }

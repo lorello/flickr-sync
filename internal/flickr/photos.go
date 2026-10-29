@@ -60,6 +60,9 @@ func (c *Client) IsAutoAlbum(title string) bool {
 		list = DefaultAutoAlbums
 	}
 	t := strings.TrimSpace(title)
+	if strings.EqualFold(t, TrashAlbumTitle) {
+		return true // il cestino di flickr-sync conta sempre come automatico
+	}
 	for _, a := range list {
 		if strings.EqualFold(t, strings.TrimSpace(a)) {
 			return true

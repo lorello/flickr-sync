@@ -432,3 +432,20 @@ func (s *Store) SetPurgeSkips(m map[string]string) error {
 	defer s.mu.Unlock()
 	return s.saveJSON("purge.json", struct{ Skips map[string]string }{m})
 }
+
+// ---- trash-album.json ----
+
+// TrashAlbum: id dell'album "Cestino flickr-sync" ("" se non ancora noto).
+func (s *Store) TrashAlbum() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var v struct{ AlbumID string }
+	_ = s.loadJSON("trash-album.json", &v)
+	return v.AlbumID
+}
+
+func (s *Store) SetTrashAlbum(id string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.saveJSON("trash-album.json", struct{ AlbumID string }{id})
+}

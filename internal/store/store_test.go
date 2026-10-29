@@ -210,3 +210,19 @@ func TestPurgeSkipsRoundTrip(t *testing.T) {
 		t.Fatal(s.PurgeSkips())
 	}
 }
+
+func TestTrashAlbumRoundTrip(t *testing.T) {
+	s, err := Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if s.TrashAlbum() != "" {
+		t.Fatal("want empty")
+	}
+	if err := s.SetTrashAlbum("77"); err != nil {
+		t.Fatal(err)
+	}
+	if s.TrashAlbum() != "77" {
+		t.Fatalf("got %q", s.TrashAlbum())
+	}
+}

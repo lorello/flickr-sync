@@ -14,6 +14,7 @@ import (
 // removalsIn: gli album non automatici di trashed in cui la foto che resta
 // e' presente (member). Sono gli unici da cui trashed si puo' togliere.
 func removalsIn(trashed flickr.Snapshot, member map[string]bool, isAuto func(string) bool) []flickr.Album {
+	isAuto = autoOrTrash(isAuto)
 	var out []flickr.Album
 	for _, a := range trashed.Albums {
 		if member[a.ID] && !isAuto(a.Title) {
@@ -69,8 +70,9 @@ type CleanupRemoval struct {
 
 // CleanupResult: rimozioni trovate (o eseguite) e azioni registrate.
 type CleanupResult struct {
-	Removals []CleanupRemoval
-	Actions  []store.Action
+	Removals  []CleanupRemoval
+	TrashAdds []CleanupRemoval // foto cestinate da mettere nell'album cestino
+	Actions   []store.Action
 }
 
 func isNotFound(err error) bool {
@@ -82,7 +84,8 @@ func isNotFound(err error) bool {
 // ogni azione "done" (non purge, non albums-cleanup) del log, ogni foto
 // cestinata (passi trash Done) viene tolta dagli album non automatici in cui
 // e' presente la foto che il caso tiene (Decision.Keep / ReplaceTarget),
-// letti ora da Flickr. confirm=false: solo elenco, nessuna scrittura.
+// letti ora da Flickr; ogni foto ancora nel cestino entra anche nell'album
+// "Cestino flickr-sync" (passo add_to_trash_album). confirm=false: solo elenco, nessuna scrittura.
 // confirm=true: le rimozioni di ogni caso sono UNA nuova azione (Kind
 // albums-cleanup, passi remove_from_album) annullabile con undo; il caso resta
 // "done" con lo stesso ActionID. Si ferma al primo errore.
@@ -127,25 +130,24 @@ func (e *Executor) AlbumsCleanup(ctx context.Context, confirm bool) (CleanupResu
 		if !ok {
 			continue
 		}
-		keptID := keptPhoto(c.Decision)
-		if keptID == "" {
-			continue
+		// foto che resta: serve solo per le rimozioni dagli album; il
+		// cestino si riempie comunque
+		var kept *flickr.Snapshot
+		if keptID := keptPhoto(c.Decision); keptID != "" {
+			k, err := e.F.Snapshot(ctx, keptID)
+			switch {
+			case isNotFound(err):
+			case err != nil:
+				return res, fmt.Errorf("caso %s: lettura %s: %w", caseID, keptID, err)
+			case !isTrashed(k): // se ora e' nel cestino non si toglie nulla
+				kept = &k
+			}
 		}
-		kept, err := e.F.Snapshot(ctx, keptID)
-		if isNotFound(err) {
-			continue
-		}
-		if err != nil {
-			return res, fmt.Errorf("caso %s: lettura %s: %w", caseID, keptID, err)
-		}
-		if isTrashed(kept) {
-			continue // la foto "che resta" e' ora nel cestino: non si tocca nulla
-		}
-		var found []CleanupRemoval
+		var found, adds []CleanupRemoval
 		seen := map[string]bool{}
 		snaps := map[string]flickr.Snapshot{}
 		for _, it := range byCase[caseID] {
-			if it.photoID == keptID || seen[it.photoID] {
+			if (kept != nil && it.photoID == kept.ID) || seen[it.photoID] {
 				continue
 			}
 			seen[it.photoID] = true
@@ -157,16 +159,27 @@ func (e *Executor) AlbumsCleanup(ctx context.Context, confirm bool) (CleanupResu
 				return res, fmt.Errorf("caso %s: lettura %s: %w", caseID, it.photoID, err)
 			}
 			snaps[s.ID] = s
-			for _, al := range albumRemovals(s, kept, e.F.IsAutoAlbum) {
-				found = append(found, CleanupRemoval{ActionID: it.actionID, CaseID: caseID,
-					PhotoID: s.ID, KeptID: keptID, Album: al})
+			if kept != nil {
+				for _, al := range albumRemovals(s, *kept, e.F.IsAutoAlbum) {
+					found = append(found, CleanupRemoval{ActionID: it.actionID, CaseID: caseID,
+						PhotoID: s.ID, KeptID: kept.ID, Album: al})
+				}
+			}
+			if isTrashed(s) && !inTrashAlbum(s, e.S.TrashAlbum()) {
+				r := CleanupRemoval{ActionID: it.actionID, CaseID: caseID, PhotoID: s.ID,
+					Album: flickr.Album{Title: flickr.TrashAlbumTitle}}
+				if kept != nil {
+					r.KeptID = kept.ID
+				}
+				adds = append(adds, r)
 			}
 		}
 		res.Removals = append(res.Removals, found...)
-		if !confirm || len(found) == 0 {
+		res.TrashAdds = append(res.TrashAdds, adds...)
+		if !confirm || len(found)+len(adds) == 0 {
 			continue
 		}
-		a, err := e.recordCleanup(ctx, c, found)
+		a, err := e.recordCleanup(ctx, c, found, adds, snaps)
 		if a.ID != "" {
 			res.Actions = append(res.Actions, a)
 		}
@@ -178,7 +191,7 @@ func (e *Executor) AlbumsCleanup(ctx context.Context, confirm bool) (CleanupResu
 }
 
 // recordCleanup esegue le rimozioni di un caso come una nuova azione.
-func (e *Executor) recordCleanup(ctx context.Context, c store.CaseRec, rs []CleanupRemoval) (store.Action, error) {
+func (e *Executor) recordCleanup(ctx context.Context, c store.CaseRec, rs, adds []CleanupRemoval, snaps map[string]flickr.Snapshot) (store.Action, error) {
 	id, err := e.S.NextActionID()
 	if err != nil {
 		return store.Action{}, err
@@ -192,6 +205,12 @@ func (e *Executor) recordCleanup(ctx context.Context, c store.CaseRec, rs []Clea
 		if err != nil {
 			break
 		}
+	}
+	for _, x := range adds {
+		if err != nil {
+			break
+		}
+		err = r.toTrashAlbum(snaps[x.PhotoID])
 	}
 	if !r.appended {
 		return store.Action{}, err

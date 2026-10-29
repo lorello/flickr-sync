@@ -43,6 +43,8 @@ type fake struct {
 	onReplace  func(s *flickr.Snapshot)
 	onSnapshot func(id string, n int, s *flickr.Snapshot)
 	replaced   [][]byte
+	sets       map[string]string // album esistenti: id -> titolo
+	nextSet    int
 }
 
 func newFake() *fake {
@@ -111,7 +113,7 @@ func (f *fake) writes() []string {
 	var w []string
 	for _, c := range f.calls {
 		if !strings.HasPrefix(c, "Snapshot") && !strings.HasPrefix(c, "DownloadOriginal") && !strings.HasPrefix(c, "CheckPerms") &&
-			!strings.HasPrefix(c, "FindByBase") {
+			!strings.HasPrefix(c, "FindByBase") && !strings.HasPrefix(c, "FindAlbumByTitle") && !strings.HasPrefix(c, "AlbumExists") {
 			w = append(w, c)
 		}
 	}
@@ -323,8 +325,50 @@ func (f *fake) AddToAlbum(_ context.Context, albumID, id string) error {
 	if err != nil {
 		return err
 	}
-	p.Albums = append(p.Albums, flickr.Album{ID: albumID, Title: "t-" + albumID})
+	title := "t-" + albumID
+	if t, ok := f.sets[albumID]; ok {
+		title = t
+	}
+	p.Albums = append(p.Albums, flickr.Album{ID: albumID, Title: title})
 	return nil
+}
+
+func (f *fake) FindAlbumByTitle(_ context.Context, title string) (string, error) {
+	if err := f.rec("FindAlbumByTitle", title); err != nil {
+		return "", err
+	}
+	for id, t := range f.sets {
+		if strings.EqualFold(t, title) {
+			return id, nil
+		}
+	}
+	return "", nil
+}
+
+func (f *fake) AlbumExists(_ context.Context, id string) (bool, error) {
+	if err := f.rec("AlbumExists", id); err != nil {
+		return false, err
+	}
+	_, ok := f.sets[id]
+	return ok, nil
+}
+
+func (f *fake) CreateAlbum(_ context.Context, title, primary string) (string, error) {
+	if err := f.rec("CreateAlbum", title, " ", primary); err != nil {
+		return "", err
+	}
+	p, err := f.get(primary)
+	if err != nil {
+		return "", err
+	}
+	if f.sets == nil {
+		f.sets = map[string]string{}
+	}
+	f.nextSet++
+	id := fmt.Sprintf("set%d", f.nextSet)
+	f.sets[id] = title
+	p.Albums = append(p.Albums, flickr.Album{ID: id, Title: title})
+	return id, nil
 }
 
 func (f *fake) RemoveFromAlbum(_ context.Context, albumID, id string) error {
@@ -481,9 +525,11 @@ func TestExecuteKeepCopyCopiesMetaAndPrivacy(t *testing.T) {
 	if o.Privacy != private || !has(tagRaws(o), "flickrsync:trash=2026-10-28") {
 		t.Fatalf("orig %+v", o)
 	}
-	// privacy della copia per ultima tra i metadati, poi il cestino
+	// privacy della copia per ultima tra i metadati, poi il cestino, poi
+	// l'album cestino (creato con l'originale come copertina)
 	w := v.f.writes()
-	if !strings.HasPrefix(w[len(w)-3], "SetPerms c") || !strings.HasPrefix(w[len(w)-2], "SetPerms o") || !strings.HasPrefix(w[len(w)-1], "AddTags o") {
+	if !strings.HasPrefix(w[len(w)-4], "SetPerms c") || !strings.HasPrefix(w[len(w)-3], "SetPerms o") || !strings.HasPrefix(w[len(w)-2], "AddTags o") ||
+		!strings.HasPrefix(w[len(w)-1], "CreateAlbum") {
 		t.Fatalf("order %v", w)
 	}
 	if a.Status != "done" || v.caseRec(t).Status != "done" || v.caseRec(t).ActionID != a.ID {
@@ -894,8 +940,8 @@ func TestUndoRefusesToRepublishGuardedPhoto(t *testing.T) {
 	if o.Privacy != private || u.Status != "undo_partial" {
 		t.Fatalf("orig %+v undo %+v", o, u)
 	}
-	last := u.Steps[len(u.Steps)-1]
-	if last.Op != "trash" || !last.Done {
+	last := u.Steps[len(u.Steps)-2] // the last one is add_to_trash_album (undone first)
+	if last.Op != "trash" || !last.Done || u.Steps[len(u.Steps)-1].Done {
 		t.Fatalf("trash step should stay not-undone: %+v", last)
 	}
 	if v.caseRec(t).Status != "undo_partial" || len(v.r.got) != 2 || v.r.got[1].Status != "undo_partial" {

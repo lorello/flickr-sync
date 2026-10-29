@@ -11,7 +11,18 @@ import (
 	"flickrsync/internal/store"
 )
 
+// albumIDs: album della foto escluso l'album cestino (testato a parte).
 func albumIDs(s *flickr.Snapshot) []string {
+	var ids []string
+	for _, a := range s.Albums {
+		if a.Title != flickr.TrashAlbumTitle {
+			ids = append(ids, a.ID)
+		}
+	}
+	return ids
+}
+
+func allAlbumIDs(s *flickr.Snapshot) []string {
 	var ids []string
 	for _, a := range s.Albums {
 		ids = append(ids, a.ID)
@@ -199,7 +210,8 @@ func TestAlbumsCleanupYesRecordsUndoableAction(t *testing.T) {
 	}
 	a := res.Actions[0]
 	if a.ID != "a0003" || a.CaseID != base || a.Status != "done" || a.Kind != store.KindAlbumsCleanup ||
-		len(a.Steps) != 1 || a.Steps[0].Op != "remove_from_album" || !a.Steps[0].Done || a.Steps[0].PhotoID != "o" {
+		len(a.Steps) != 2 || a.Steps[0].Op != "remove_from_album" || !a.Steps[0].Done || a.Steps[0].PhotoID != "o" ||
+		a.Steps[1].Op != "add_to_trash_album" {
 		t.Fatalf("action %+v", a)
 	}
 	if got := albumIDs(v.f.photos["o"]); len(got) != 2 || !has(got, "auto1") || !has(got, "Z") {

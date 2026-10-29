@@ -62,6 +62,7 @@ type fakeFlickr struct {
 	failMeth map[string]bool // il metodo fallisce con un errore Flickr permanente
 	nextTag  int
 	calls    map[string]int
+	sets     map[string]string // album creati/esistenti: id -> titolo
 }
 
 func newFakeFlickr(t *testing.T) *fakeFlickr {
@@ -191,6 +192,9 @@ func (f *fakeFlickr) serve(w http.ResponseWriter, r *http.Request) {
 		sets := []any{}
 		for _, id := range p.Albums {
 			title := albumTitles[id]
+			if t, ok := f.sets[id]; ok {
+				title = t
+			}
 			if title == "" {
 				title = id
 			}
@@ -201,6 +205,28 @@ func (f *fakeFlickr) serve(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		enc.Encode(ok(map[string]any{"set": sets}))
+	case "flickr.photosets.getList":
+		list := []any{}
+		for id, t := range f.sets {
+			list = append(list, map[string]any{"id": id, "title": map[string]any{"_content": t}})
+		}
+		enc.Encode(ok(map[string]any{"photosets": map[string]any{"page": 1, "pages": 1, "photoset": list}}))
+	case "flickr.photosets.getInfo":
+		if _, found := f.sets[q.Get("photoset_id")]; !found {
+			enc.Encode(map[string]any{"stat": "fail", "code": 1, "message": "Photoset not found"})
+			return
+		}
+		enc.Encode(ok(map[string]any{"photoset": map[string]any{"id": q.Get("photoset_id")}}))
+	case "flickr.photosets.create":
+		if f.sets == nil {
+			f.sets = map[string]string{}
+		}
+		id := fmt.Sprintf("set%d", len(f.sets)+1)
+		f.sets[id] = q.Get("title")
+		pp := f.photos[q.Get("primary_photo_id")]
+		pp.Albums = append(pp.Albums, id)
+		f.writes = append(f.writes, m+" "+pp.ID+" "+q.Get("title"))
+		enc.Encode(ok(map[string]any{"photoset": map[string]any{"id": id}}))
 	case "flickr.photosets.addPhoto":
 		f.writes = append(f.writes, m+" "+p.ID+" "+q.Get("photoset_id"))
 		p.Albums = append(p.Albums, q.Get("photoset_id"))

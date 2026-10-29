@@ -40,6 +40,9 @@ type Flickr interface {
 	IsAutoAlbum(title string) bool
 	AddToAlbum(ctx context.Context, albumID, photoID string) error
 	RemoveFromAlbum(ctx context.Context, albumID, photoID string) error
+	FindAlbumByTitle(ctx context.Context, title string) (string, error)
+	AlbumExists(ctx context.Context, id string) (bool, error)
+	CreateAlbum(ctx context.Context, title, primaryID string) (string, error)
 	Delete(ctx context.Context, id string) error
 }
 
@@ -61,6 +64,8 @@ type Executor struct {
 	S   *store.Store
 	R   Reporter
 	Now func() time.Time
+
+	trashAlbum string // id dell'album cestino verificato in questo processo
 }
 
 // ErrNeedsDecision: i dati vivi non permettono di procedere senza l'utente;
@@ -630,13 +635,14 @@ func (r *run) leaveAlbums(id string, member map[string]bool) error {
 // in cui keep e' ora presente (gia' prima o aggiunta qui).
 func (r *run) copyAlbums(keep flickr.Snapshot, fromIDs []string) (map[string]bool, error) {
 	ctx, F := r.ctx, r.e.F
+	skip := autoOrTrash(F.IsAutoAlbum)
 	inAlbum := map[string]bool{}
 	for _, a := range keep.Albums {
 		inAlbum[a.ID] = true
 	}
 	for _, id := range fromIDs {
 		for _, a := range r.snaps[id].Albums {
-			if inAlbum[a.ID] || F.IsAutoAlbum(a.Title) {
+			if inAlbum[a.ID] || skip(a.Title) {
 				continue
 			}
 			inAlbum[a.ID] = true
@@ -662,7 +668,7 @@ func (r *run) trash(id string) error {
 		return &askErr{fmt.Sprintf("la foto %s da cestinare ha ora statistiche", id)}
 	}
 	tag := trashPrefix + r.e.Now().Format("2006-01-02")
-	return r.step("trash", id, permsOf(s), tag, func() error {
+	if err := r.step("trash", id, permsOf(s), tag, func() error {
 		changed := s.Privacy != (flickr.Privacy{})
 		if changed {
 			if err := F.SetPerms(ctx, id, flickr.Privacy{}, s.PermComment, s.PermAddMeta); err != nil {
@@ -678,7 +684,10 @@ func (r *run) trash(id string) error {
 			return err
 		}
 		return nil
-	})
+	}); err != nil {
+		return err
+	}
+	return r.toTrashAlbum(s)
 }
 
 func (r *run) replaceTrashCopy(caseBase string, live decide.Case, d decide.Decision) error {
@@ -1103,6 +1112,28 @@ func (e *Executor) inverse(ctx context.Context, st store.Step) error {
 			}
 		}
 		return F.AddToAlbum(ctx, a.AlbumID, id)
+	case "add_to_trash_album":
+		var a trashAlbumVal
+		_ = json.Unmarshal(st.After, &a)
+		if a.AlbumID == "" {
+			_ = json.Unmarshal(st.Before, &a)
+		}
+		if a.AlbumID == "" {
+			a.AlbumID = e.S.TrashAlbum() // album creato ma passo non aggiornato
+		}
+		if a.AlbumID == "" {
+			return nil
+		}
+		s, err := F.Snapshot(ctx, id)
+		if err != nil {
+			return err
+		}
+		for _, x := range s.Albums {
+			if x.ID == a.AlbumID {
+				return F.RemoveFromAlbum(ctx, a.AlbumID, id)
+			}
+		}
+		return nil
 	case "set_perms":
 		p, err := decodePerms(st.Before)
 		if err != nil {
