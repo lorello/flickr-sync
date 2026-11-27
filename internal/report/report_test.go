@@ -128,7 +128,7 @@ func TestBatchAndNotifyFailureNotFatal(t *testing.T) {
 	}
 }
 
-const block = "- TODO flickr-sync: decidere su [X](l) — riga 4\n\tflickr-sync:: X\n\tcomando:: `flickr-sync show X` oppure /flickr-decisioni\n"
+const block = "- TODO flickr-sync: decidere su [X](l) — riga 4\n\t- chiave `X` · comando: `flickr-sync show X` oppure /flickr-decisioni\n"
 
 func TestTaskAppendThenMarkDone(t *testing.T) {
 	r, _, dir := setup(t)
@@ -185,7 +185,7 @@ func TestTaskFindsBlockInOlderJournal(t *testing.T) {
 	// oltre 14 giorni: non trovato, si appende oggi
 	os.WriteFile(filepath.Join(dir, "2026_10_13.md"), []byte(strings.Replace(block, "X", "Y", -1)), 0o644)
 	r.Task("Y", "TODO", "t", "c")
-	if !strings.Contains(read(t, filepath.Join(dir, "2026_10_28.md")), "flickr-sync:: Y") {
+	if !strings.Contains(read(t, filepath.Join(dir, "2026_10_28.md")), "- chiave `Y` · comando: c") {
 		t.Fatal("Y non appeso oggi")
 	}
 }
@@ -240,6 +240,31 @@ func TestDoneMarksTaskDoneAndPartialDoing(t *testing.T) {
 	got = read(t, filepath.Join(dir, "2026_10_28.md"))
 	if strings.Contains(got, "- DOING") || !strings.Contains(got, "- DONE flickr-sync: azione interrotta") || !strings.Contains(got, "annullata l'azione su") {
 		t.Fatalf("%q", got)
+	}
+}
+
+func TestTaskSkipsLogbookLinesNewFormat(t *testing.T) {
+	r, _, dir := setup(t)
+	p := filepath.Join(dir, "2026_10_28.md")
+	content := "- DOING flickr-sync: x\n\t:LOGBOOK:\n\tCLOCK: [2026-10-28 Wed 09:00:00]\n\t:END:\n\t- chiave `X` · comando: c\n"
+	os.WriteFile(p, []byte(content), 0o644)
+	if err := r.Task("X", "DONE", "", ""); err != nil {
+		t.Fatal(err)
+	}
+	if got := read(t, p); got != strings.Replace(content, "- DOING", "- DONE", 1) {
+		t.Fatalf("%q", got)
+	}
+}
+
+// Ogni riga scritta da flickr-sync e' un blocco col pallino.
+func TestWrittenLinesAllBullets(t *testing.T) {
+	r, _, dir := setup(t)
+	r.RetaskTree("approve", "TODO", "2 casi", "`flickr-sync plan`", []string{"A", "B"})
+	r.Task("X", "TODO", "t", "c")
+	for _, l := range strings.Split(strings.TrimRight(read(t, filepath.Join(dir, "2026_10_28.md")), "\n"), "\n") {
+		if !strings.HasPrefix(strings.TrimLeft(l, "\t"), "- ") {
+			t.Fatalf("riga senza pallino: %q", l)
+		}
 	}
 }
 
@@ -328,12 +353,12 @@ func TestRetaskReplacesBlockWhenTextChanges(t *testing.T) {
 		t.Fatal(err)
 	}
 	r.Retask("approve", "TODO", "26 casi pronti da approvare", "cmd")
-	one := ind("- TODO flickr-sync: 26 casi pronti da approvare\n\tflickr-sync:: approve\n\tcomando:: cmd\n")
+	one := ind("- TODO flickr-sync: 26 casi pronti da approvare\n\t- chiave `approve` · comando: cmd\n")
 	if got := read(t, p); got != agent+one {
 		t.Fatalf("%q", got)
 	}
 	r.Retask("approve", "TODO", "3 casi pronti da approvare", "cmd")
-	want := agent + strings.Replace(one, "TODO", "DONE", 1) + ind("- TODO flickr-sync: 3 casi pronti da approvare\n\tflickr-sync:: approve\n\tcomando:: cmd\n")
+	want := agent + strings.Replace(one, "TODO", "DONE", 1) + ind("- TODO flickr-sync: 3 casi pronti da approvare\n\t- chiave `approve` · comando: cmd\n")
 	if got := read(t, p); got != want {
 		t.Fatalf("got\n%q\nwant\n%q", got, want)
 	}
@@ -349,7 +374,7 @@ func TestNestedStructureOnEmptyJournal(t *testing.T) {
 	if err := r.Task("X", "TODO", "t", "c"); err != nil {
 		t.Fatal(err)
 	}
-	want := "- [[Agenti]]\n\t- [[Agente flickr-sync]]\n\t\t- TODO flickr-sync: t\n\t\t\tflickr-sync:: X\n\t\t\tcomando:: c\n"
+	want := "- [[Agenti]]\n\t- [[Agente flickr-sync]]\n\t\t- TODO flickr-sync: t\n\t\t\t- chiave `X` · comando: c\n"
 	if got := read(t, filepath.Join(dir, "2026_10_28.md")); got != want {
 		t.Fatalf("got\n%q\nwant\n%q", got, want)
 	}
@@ -363,14 +388,14 @@ func TestNestedAppendsAfterOtherAgent(t *testing.T) {
 	if err := r.Task("X", "TODO", "t", "c"); err != nil {
 		t.Fatal(err)
 	}
-	want := "- prima\n" + other + tAgentHead + ind("- TODO flickr-sync: t\n\tflickr-sync:: X\n\tcomando:: c\n") + "- dopo\n"
+	want := "- prima\n" + other + tAgentHead + ind("- TODO flickr-sync: t\n\t- chiave `X` · comando: c\n") + "- dopo\n"
 	if got := read(t, p); got != want {
 		t.Fatalf("got\n%q\nwant\n%q", got, want)
 	}
 	// seconda scrittura: in coda ai figli di flickr-sync, ordine preservato
 	r.Task("Y", "TODO", "u", "d")
-	want = "- prima\n" + other + tAgentHead + ind("- TODO flickr-sync: t\n\tflickr-sync:: X\n\tcomando:: c\n") +
-		ind("- TODO flickr-sync: u\n\tflickr-sync:: Y\n\tcomando:: d\n") + "- dopo\n"
+	want = "- prima\n" + other + tAgentHead + ind("- TODO flickr-sync: t\n\t- chiave `X` · comando: c\n") +
+		ind("- TODO flickr-sync: u\n\t- chiave `Y` · comando: d\n") + "- dopo\n"
 	if got := read(t, p); got != want {
 		t.Fatalf("got\n%q\nwant\n%q", got, want)
 	}
@@ -384,7 +409,7 @@ func TestNestedAcceptsPlainAgentiAndKeepsOtherAgentAfter(t *testing.T) {
 	os.WriteFile(p, []byte(pre), 0o644)
 	r.Task("X", "TODO", "t", "c")
 	want := "-  agenti \n" + tAgentHead + ind("- DONE flickr-sync: vecchio\n\tflickr-sync:: Z\n") +
-		ind("- TODO flickr-sync: t\n\tflickr-sync:: X\n\tcomando:: c\n") + "\t- [[Agente foto]]\n\t\t- x\n"
+		ind("- TODO flickr-sync: t\n\t- chiave `X` · comando: c\n") + "\t- [[Agente foto]]\n\t\t- x\n"
 	if got := read(t, p); got != want {
 		t.Fatalf("got\n%q\nwant\n%q", got, want)
 	}
@@ -402,7 +427,7 @@ func TestNestedMarkerFlipAndLegacyFlat(t *testing.T) {
 	if err := r.Task("X", "DOING", "t", "c"); err != nil {
 		t.Fatal(err)
 	}
-	want := strings.Replace(flat, "- TODO", "- DONE", 1) + agent + ind("- DOING flickr-sync: t\n\tflickr-sync:: X\n\tcomando:: c\n")
+	want := strings.Replace(flat, "- TODO", "- DONE", 1) + agent + ind("- DOING flickr-sync: t\n\t- chiave `X` · comando: c\n")
 	if got := read(t, p); got != want {
 		t.Fatalf("got\n%q\nwant\n%q", got, want)
 	}
@@ -417,7 +442,7 @@ func TestApproveTaskTreePropertiesFirstThenChildren(t *testing.T) {
 		t.Fatal(err)
 	}
 	r.RetaskTree("approve", "TODO", head, "cmd", kids) // identico: nulla
-	one := ind("- TODO flickr-sync: " + head + "\n\tflickr-sync:: approve\n\tcomando:: cmd\n\t- A — tengo [a](u1), cestino [b](u2)\n\t- B — tengo [c](u3)\n")
+	one := ind("- TODO flickr-sync: " + head + "\n\t- chiave `approve` · comando: cmd\n\t- A — tengo [a](u1), cestino [b](u2)\n\t- B — tengo [c](u3)\n")
 	if got := read(t, p); got != agent+one {
 		t.Fatalf("got\n%q", got)
 	}
@@ -425,7 +450,7 @@ func TestApproveTaskTreePropertiesFirstThenChildren(t *testing.T) {
 	kids2 := []string{"A — tengo [a](u1), cestino [b](u2)", "C — tengo [d](u4)"}
 	r.RetaskTree("approve", "TODO", head, "cmd", kids2)
 	want := agent + strings.Replace(one, "- TODO", "- DONE", 1) +
-		ind("- TODO flickr-sync: "+head+"\n\tflickr-sync:: approve\n\tcomando:: cmd\n\t- A — tengo [a](u1), cestino [b](u2)\n\t- C — tengo [d](u4)\n")
+		ind("- TODO flickr-sync: "+head+"\n\t- chiave `approve` · comando: cmd\n\t- A — tengo [a](u1), cestino [b](u2)\n\t- C — tengo [d](u4)\n")
 	if got := read(t, p); got != want {
 		t.Fatalf("got\n%q\nwant\n%q", got, want)
 	}

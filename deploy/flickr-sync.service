@@ -7,4 +7,4 @@ Type=oneshot
 Environment=DISPLAY=:1
 Environment=DBUS_SESSION_BUS_ADDRESS=unix:path=%t/bus
 # env_secrets ha righe "export VAR=valore": EnvironmentFile non le legge, quindi source in bash.
-ExecStart=/bin/bash -c 'set -a; . /run/user/%U/env_secrets || { echo "env_secrets mancante: lanciare personal-secrets-load"; exit 1; }; exec %h/bin/flickr-sync scan'
+ExecStart=/bin/bash -c 'set -a; . /run/user/%U/env_secrets || { echo "env_secrets mancante: lanciare personal-secrets-load"; exit 1; }; exec %h/bin/flickr-sync --journal-dir=%h/Documenti/logseq-family/journals scan'

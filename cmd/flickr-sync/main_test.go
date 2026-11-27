@@ -477,7 +477,7 @@ func TestScanWaitBecomesReplace(t *testing.T) {
 	if !strings.Contains(out, base+"  wait  riga -  attesa") {
 		t.Fatalf("scan T: %q", out)
 	}
-	if j := h.journalToday(); !strings.Contains(j, "- DOING flickr-sync: ") || !strings.Contains(j, "\tflickr-sync:: "+base+"\n") {
+	if j := h.journalToday(); !strings.Contains(j, "- DOING flickr-sync: ") || !strings.Contains(j, "\t- chiave `"+base+"` · comando: ") {
 		t.Fatalf("journal %q", j)
 	}
 	h.now = t0.Add(25 * time.Hour)
@@ -547,7 +547,7 @@ func TestScanAskTaskAndDecideKeepCopy(t *testing.T) {
 		t.Fatalf("pending\n%q\nwant\n%q", out, want)
 	}
 	j := h.journalToday()
-	if !strings.Contains(j, "- TODO flickr-sync: decidere su ["+base+"](https://www.flickr.com/photos/lorello/100) — originale e copia hanno entrambi statistiche: serve una decisione (riga 4)\n\t\t\tflickr-sync:: "+base+"\n\t\t\tcomando:: `flickr-sync show "+base+"` oppure /flickr-decisioni\n") {
+	if !strings.Contains(j, "- TODO flickr-sync: decidere su ["+base+"](https://www.flickr.com/photos/lorello/100) — originale e copia hanno entrambi statistiche: serve una decisione (riga 4)\n\t\t\t- chiave `"+base+"` · comando: `flickr-sync show "+base+"` oppure /flickr-decisioni\n") {
 		t.Fatalf("journal %q", j)
 	}
 	if len(h.notes) != 1 || !strings.Contains(h.notes[0], "1 decisioni in attesa") {
@@ -680,7 +680,7 @@ func TestPurgeListsAndTracksTask(t *testing.T) {
 		t.Fatalf("purge %q", out)
 	}
 	j := h.journalToday()
-	if !strings.Contains(j, "- TODO flickr-sync: cancellare definitivamente 1 foto dal cestino\n\t\t\tflickr-sync:: purge\n") {
+	if !strings.Contains(j, "- TODO flickr-sync: cancellare definitivamente 1 foto dal cestino\n\t\t\t- chiave `purge` · comando: ") {
 		t.Fatalf("journal %q", j)
 	}
 	code, _, errOut := h.run("purge", "--yes")
@@ -927,7 +927,7 @@ func TestStateChangeClosesOldBlock(t *testing.T) {
 	if !strings.Contains(all, "- DONE flickr-sync: in attesa della copia") || strings.Contains(all, "- DOING") {
 		t.Fatalf("journal %q", all)
 	}
-	if !strings.Contains(all, "- TODO flickr-sync: 1 foto modificate in Google Foto da allineare su Flickr (da approvare)\n\t\t\tflickr-sync:: approve\n\t\t\tcomando:: `flickr-sync approve <case>…` oppure /flickr-decisioni\n\t\t\t- "+base+" — sostituisco il file con la versione ritoccata [") {
+	if !strings.Contains(all, "- TODO flickr-sync: 1 foto modificate in Google Foto da allineare su Flickr (da approvare)\n\t\t\t- chiave `approve` · comando: `flickr-sync approve <case>…` oppure /flickr-decisioni\n\t\t\t- "+base+" — sostituisco il file con la versione ritoccata [") {
 		t.Fatalf("approve task %q", all)
 	}
 	h.mustRun("approve", "--next", "3")
@@ -990,7 +990,7 @@ func TestPurgeReminderSkipsRestoredAndClosesTask(t *testing.T) {
 	}
 	h.now = h.now.Add(24 * time.Hour)
 	h.mustRun("scan")
-	if strings.Contains(h.journalToday(), "flickr-sync:: purge") {
+	if strings.Contains(h.journalToday(), "chiave `purge`") {
 		t.Fatalf("promemoria per foto ripristinata: %q", h.journalToday())
 	}
 }

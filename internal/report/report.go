@@ -1,7 +1,9 @@
 // Package report porta all'utente cio' che flickr-sync fa: notifiche desktop
 // (notify-send) e journal Logseq del giorno. Il journal e' la lista attivita'
 // dell'agente: righe per le azioni eseguite e blocchi TODO/DOING/DONE
-// riconoscibili dalla proprieta' "flickr-sync:: <chiave>". Del journal si
+// riconoscibili dal primo figlio "- chiave `<chiave>` · comando: ..." (ogni
+// riga e' un blocco col pallino; i vecchi blocchi con la proprieta'
+// "flickr-sync:: <chiave>" sono ancora riconosciuti). Del journal si
 // modifica solo il marcatore dei propri blocchi; tutto il resto e' append.
 package report
 
@@ -435,6 +437,29 @@ var (
 	headLine    = regexp.MustCompile(`^([ \t]*- )(TODO|DOING|DONE) `)
 )
 
+// keyLine e' il contenuto del figlio che porta la chiave del blocco attivita'.
+func keyLine(key, cmd string) string {
+	if cmd == "" {
+		return "chiave `" + key + "`"
+	}
+	return "chiave `" + key + "` · comando: " + cmd
+}
+
+// isKeyLine: l (riga indentata) e' il figlio chiave di key.
+func isKeyLine(l, key string) bool {
+	c, ok := blockContent(l)
+	if !ok || l == strings.TrimLeft(l, " \t") {
+		return false
+	}
+	return c == keyLine(key, "") || strings.HasPrefix(c, keyLine(key, "")+" · ")
+}
+
+// isAnyKeyLine: l e' un figlio chiave (di qualunque chiave).
+func isAnyKeyLine(l string) bool {
+	c, ok := blockContent(l)
+	return ok && strings.HasPrefix(c, "chiave `")
+}
+
 // found e' un blocco attivita' esistente.
 type found struct {
 	path   string
@@ -443,12 +468,13 @@ type found struct {
 	marker string
 }
 
-// find cerca il blocco piu' recente con "flickr-sync:: key" (oggi, poi a
-// ritroso per lookback giorni; nel file vince l'ultimo). La proprieta' deve
-// essere indentata e far parte di un blocco "- TODO|DOING|DONE ...": risalendo
-// si saltano altre proprieta' e le righe :LOGBOOK: di Logseq (vedi logbookLine).
+// find cerca il blocco piu' recente con chiave key (oggi, poi a ritroso per
+// lookback giorni; nel file vince l'ultimo). La chiave e' il figlio
+// "- chiave `key` ..." (o, nei vecchi blocchi, la proprieta' "flickr-sync::
+// key") di un blocco "- TODO|DOING|DONE ..." di un livello sopra; risalendo si
+// saltano proprieta' e righe :LOGBOOK: di Logseq (vedi logbookLine).
 func (r *Report) find(key string) (*found, error) {
-	want := "flickr-sync:: " + key
+	legacy := "flickr-sync:: " + key
 	day := r.now()
 	for i := 0; i <= lookback; i++ {
 		p := r.journalPath(day.AddDate(0, 0, -i))
@@ -462,7 +488,8 @@ func (r *Report) find(key string) (*found, error) {
 		lines := strings.SplitAfter(string(b), "\n")
 		for j := len(lines) - 1; j >= 0; j-- {
 			l := strings.TrimRight(lines[j], "\r\n")
-			if l == strings.TrimLeft(l, " \t") || strings.TrimSpace(l) != want {
+			child := isKeyLine(l, key)
+			if !child && (l == strings.TrimLeft(l, " \t") || strings.TrimSpace(l) != legacy) {
 				continue
 			}
 			h := j - 1
@@ -471,6 +498,9 @@ func (r *Report) find(key string) (*found, error) {
 				h--
 			}
 			if h < 0 {
+				continue
+			}
+			if child && indentOf(lines[h]) != indentOf(l)-1 {
 				continue
 			}
 			m := headLine.FindStringSubmatch(lines[h])
@@ -493,7 +523,7 @@ func (r *Report) Task(key, marker, text, cmd string) error {
 }
 
 // TaskTree: come Task, con blocchi figli (una riga di testo ciascuno) scritti
-// dopo le proprieta' (Logseq vuole le proprieta' subito sotto la prima riga).
+// dopo il figlio chiave.
 func (r *Report) TaskTree(key, marker, text, cmd string, children []string) error {
 	switch marker {
 	case "TODO", "DOING", "DONE":
@@ -517,8 +547,7 @@ func (r *Report) TaskTree(key, marker, text, cmd string, children []string) erro
 	}
 	block := []string{
 		fmt.Sprintf("- %s flickr-sync: %s\n", marker, text),
-		fmt.Sprintf("\tflickr-sync:: %s\n", key),
-		fmt.Sprintf("\tcomando:: %s\n", cmd),
+		"\t- " + keyLine(key, cmd) + "\n",
 	}
 	for _, c := range children {
 		block = append(block, "\t- "+c+"\n")
@@ -533,12 +562,12 @@ func (r *Report) Retask(key, marker, text, cmd string) error {
 	return r.RetaskTree(key, marker, text, cmd, nil)
 }
 
-// openChildren: testi dei blocchi figli diretti del blocco f (dopo le proprieta').
+// openChildren: testi dei blocchi figli diretti del blocco f, escluso il figlio chiave.
 func (f *found) openChildren() []string {
 	end := subtreeEnd(f.lines, f.head)
 	var out []string
 	for i := f.head + 1; i < end; i++ {
-		if c, ok := blockContent(f.lines[i]); ok && indentOf(f.lines[i]) == indentOf(f.lines[f.head])+1 {
+		if c, ok := blockContent(f.lines[i]); ok && indentOf(f.lines[i]) == indentOf(f.lines[f.head])+1 && !isAnyKeyLine(f.lines[i]) {
 			out = append(out, c)
 		}
 	}
