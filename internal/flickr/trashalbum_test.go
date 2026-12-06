@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"strings"
 	"testing"
 	"time"
 )
@@ -89,5 +90,51 @@ func TestCreateAlbum(t *testing.T) {
 	q := (*calls)[0]
 	if q.Get("title") != TrashAlbumTitle || q.Get("primary_photo_id") != "42" {
 		t.Fatalf("params %v", q)
+	}
+}
+
+func TestAlbumIDsByTitleFindsAll(t *testing.T) {
+	c, _ := formClient(t, map[string]func(url.Values) any{
+		"flickr.photosets.getList": func(q url.Values) any {
+			if q.Get("page") == "1" {
+				return ok(map[string]any{"photosets": map[string]any{"page": 1, "pages": 2, "photoset": []any{
+					map[string]any{"id": "1", "title": map[string]any{"_content": "Auto caricamento"}},
+					map[string]any{"id": "2", "title": map[string]any{"_content": "Mare"}}}}})
+			}
+			return ok(map[string]any{"photosets": map[string]any{"page": 2, "pages": 2, "photoset": []any{
+				map[string]any{"id": "3", "title": map[string]any{"_content": " auto CARICAMENTO "}}}}})
+		},
+	})
+	ids, err := c.AlbumIDsByTitle(context.Background(), "Auto caricamento")
+	if err != nil || len(ids) != 2 || ids[0] != "1" || ids[1] != "3" {
+		t.Fatalf("%v %v", ids, err)
+	}
+}
+
+func TestAlbumPhotoIDsPaginates(t *testing.T) {
+	c, calls := formClient(t, map[string]func(url.Values) any{
+		"flickr.photosets.getPhotos": func(q url.Values) any {
+			if q.Get("photoset_id") != "9" {
+				return map[string]any{"stat": "fail", "code": 1, "message": "Photoset not found"}
+			}
+			if q.Get("page") == "1" {
+				return ok(map[string]any{"photoset": map[string]any{"page": 1, "pages": 2, "total": "3", "photo": []any{
+					map[string]any{"id": "a"}, map[string]any{"id": "b"}}}})
+			}
+			return ok(map[string]any{"photoset": map[string]any{"page": "2", "pages": "2", "total": "3", "photo": []any{
+				map[string]any{"id": "c"}}}})
+		},
+	})
+	ids, err := c.AlbumPhotoIDs(context.Background(), "9")
+	if err != nil || strings.Join(ids, ",") != "a,b,c" {
+		t.Fatalf("%v %v", ids, err)
+	}
+	if len(*calls) != 2 {
+		t.Fatalf("calls %v", *calls)
+	}
+	// album sparito (svuotato e cancellato da Flickr): nessuna foto, nessun errore
+	ids, err = c.AlbumPhotoIDs(context.Background(), "8")
+	if err != nil || len(ids) != 0 {
+		t.Fatalf("%v %v", ids, err)
 	}
 }

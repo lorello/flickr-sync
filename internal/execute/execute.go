@@ -41,6 +41,8 @@ type Flickr interface {
 	AddToAlbum(ctx context.Context, albumID, photoID string) error
 	RemoveFromAlbum(ctx context.Context, albumID, photoID string) error
 	FindAlbumByTitle(ctx context.Context, title string) (string, error)
+	AlbumIDsByTitle(ctx context.Context, title string) ([]string, error)
+	AlbumPhotoIDs(ctx context.Context, albumID string) ([]string, error)
 	AlbumExists(ctx context.Context, id string) (bool, error)
 	CreateAlbum(ctx context.Context, title, primaryID string) (string, error)
 	Delete(ctx context.Context, id string) error
@@ -921,8 +923,8 @@ func (e *Executor) Undo(ctx context.Context, actionID string) (store.Action, err
 	if err := e.S.AppendAction(a); err != nil {
 		uerr = errors.Join(uerr, fmt.Errorf("log azioni: %w", err))
 	}
-	if a.Kind == store.KindAlbumsCleanup {
-		// azione di albums-cleanup: il caso resta com'e' (stato e ActionID
+	if a.Kind == store.KindAlbumsCleanup || a.Kind == store.KindAutoAlbums {
+		// albums-cleanup / auto-albums: il caso (se c'e') resta com'e' (stato e ActionID
 		// sono quelli dell'azione che ha cestinato)
 		c, _, err := e.caseOf(a.CaseID)
 		if err != nil {

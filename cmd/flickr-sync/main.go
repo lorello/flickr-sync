@@ -64,6 +64,9 @@ comandi:
   mode [dry-run|manual|auto]            mostra o imposta la modalità
   purge [--older-than 30d] [--yes]      elenca (o cancella) le foto nel cestino
   albums-cleanup [--yes]                elenca (o esegue) le foto cestinate da togliere
+  auto-albums [--yes] [--limit N]       elenca (o toglie) le foto negli album dell'app
+                                        ("Auto caricamento", "Auto Upload"); in mode auto
+                                        lo fa anche ogni scan, al massimo 100 per giro
                                         dagli album della foto che resta e da mettere
                                         nell'album "Cestino flickr-sync" (azioni già fatte)
   status                                modalità, conteggi, permessi del token
@@ -147,6 +150,7 @@ func (a *app) run(ctx context.Context, args []string) int {
 		"purge":   {a.cmdPurge, true},
 
 		"albums-cleanup": {a.cmdAlbumsCleanup, true},
+		"auto-albums":    {a.cmdAutoAlbums, true},
 	}
 	c, ok := cmds[cmd]
 	if !ok {
@@ -1181,6 +1185,15 @@ func (a *app) cmdScan(ctx context.Context, args []string) error {
 	if err := a.st.SaveFiles(state); err != nil {
 		return fmt.Errorf("salvataggio stato file: %w", err)
 	}
+	if a.st.Mode() == store.ModeAuto {
+		if err := a.autoAlbumsStep(ctx); err != nil {
+			if isAuth(err) || ctx.Err() != nil {
+				a.rep.Batch(executed)
+				return err
+			}
+			a.warn("album automatici: %v", err)
+		}
+	}
 	a.purgeReminder()
 	a.approveTask()
 	a.rep.Pending(a.countAsk())
@@ -1677,6 +1690,85 @@ func (a *app) cmdAlbumsCleanup(ctx context.Context, args []string) error {
 	default:
 		a.out("%d rimozioni e %d aggiunte al cestino in %d casi: rilanciare con --yes per eseguirle",
 			len(res.Removals), len(res.TrashAdds), len(cases))
+	}
+	return err
+}
+
+// autoAlbumsPerRun: rimozioni massime dagli album automatici per ogni scan
+// (lo scan e' orario: l'arretrato si smaltisce senza saturare l'API).
+const autoAlbumsPerRun = 100
+
+// autoAlbumsStep: in mode auto ogni scan toglie dagli album dell'app
+// (execute.AutoAlbumTitles) fino a autoAlbumsPerRun foto.
+func (a *app) autoAlbumsStep(ctx context.Context) error {
+	ex, err := a.executor()
+	if err != nil {
+		return err
+	}
+	res, err := ex.EmptyAutoAlbums(ctx, true, autoAlbumsPerRun)
+	if res.Action.ID != "" {
+		msg := fmt.Sprintf("album automatici: tolte %d foto (azione %s, undo: `flickr-sync undo %s`)",
+			doneSteps(res.Action), res.Action.ID, res.Action.ID)
+		if res.Remaining > 0 {
+			msg += fmt.Sprintf(", %d rimaste al prossimo giro", res.Remaining)
+		}
+		a.out("%s", msg)
+	}
+	return err
+}
+
+func doneSteps(x store.Action) int {
+	n := 0
+	for _, st := range x.Steps {
+		if st.Done {
+			n++
+		}
+	}
+	return n
+}
+
+// cmdAutoAlbums elenca (o con --yes toglie) le foto degli album riempiti
+// dall'app mobile Flickr. La foto non cambia; una sola azione annullabile.
+func (a *app) cmdAutoAlbums(ctx context.Context, args []string) error {
+	fs := flag.NewFlagSet("auto-albums", flag.ContinueOnError)
+	fs.SetOutput(a.stderr)
+	yes := fs.Bool("yes", false, "esegue le rimozioni")
+	limit := fs.Int("limit", 0, "al massimo N rimozioni (0 = tutte)")
+	if err := fs.Parse(args); err != nil || fs.NArg() > 0 || *limit < 0 {
+		return fail("uso: auto-albums [--yes] [--limit N]")
+	}
+	if *yes && a.st.Mode() == store.ModeDryRun {
+		return fail("modalità dry-run: auto-albums --yes rifiutato (passare a manual con `flickr-sync mode manual`)")
+	}
+	ex, err := a.executor()
+	if err != nil {
+		return err
+	}
+	res, err := ex.EmptyAutoAlbums(ctx, *yes, *limit)
+	verb := "tolgo"
+	if *yes {
+		verb = "tolta"
+	}
+	n := len(res.Removals)
+	if *yes {
+		n = doneSteps(res.Action)
+	}
+	for i, r := range res.Removals {
+		if *yes && i >= n {
+			break
+		}
+		a.out("%s %s da '%s' (%s)", verb, r.PhotoID, r.Album.Title, report.PhotoURL(r.PhotoID))
+	}
+	switch {
+	case len(res.Removals) == 0:
+		a.out("nessuna foto negli album automatici")
+	case *yes:
+		a.out("%d foto tolte dagli album automatici, azione %s (undo: `flickr-sync undo %s`)", n, res.Action.ID, res.Action.ID)
+	default:
+		a.out("%d foto da togliere dagli album automatici: rilanciare con --yes per eseguire", n)
+	}
+	if res.Remaining > 0 {
+		a.out("%d rimaste al prossimo giro (--limit)", res.Remaining)
 	}
 	return err
 }

@@ -109,3 +109,11 @@ Il timer NON viene abilitato dall'installazione. Dopo la palestra: `systemctl --
 - Mai rendere pubblica una foto con tag `guard:hidden` o `guard:review`.
 - Nessun pixel a LLM: la skill legge solo l'output testuale della CLI.
 - Un solo processo alla volta (lock).
+
+## Album automatici dell'app ("Auto caricamento")
+
+L'app mobile Flickr mette ogni foto caricata negli album "Auto caricamento" / "Auto Upload". flickr-sync li svuota (decisione 2026-12-06): toglie la foto dall'album e basta, privacy, statistiche e altri album restano. Elenco fisso, non segue `FLICKRSYNC_AUTO_ALBUMS` e non tocca mai "Cestino flickr-sync".
+
+- `flickr-sync auto-albums` elenca le foto da togliere; `--yes` le toglie (rifiutato in dry-run), `--limit N` al massimo N.
+- In `mode auto` ogni `scan` toglie fino a 100 foto per giro: l'arretrato si smaltisce un po' alla volta.
+- Ogni giro è UNA azione (`auto-albums`) nel journal con link alle foto, annullabile con `flickr-sync undo <azione>`. Quando l'album si svuota Flickr lo cancella: l'undo delle foto di un album cancellato fallisce (l'app lo ricrea al caricamento successivo).

@@ -211,6 +211,25 @@ func (f *fakeFlickr) serve(w http.ResponseWriter, r *http.Request) {
 			list = append(list, map[string]any{"id": id, "title": map[string]any{"_content": t}})
 		}
 		enc.Encode(ok(map[string]any{"photosets": map[string]any{"page": 1, "pages": 1, "photoset": list}}))
+	case "flickr.photosets.getPhotos":
+		if _, found := f.sets[q.Get("photoset_id")]; !found {
+			enc.Encode(map[string]any{"stat": "fail", "code": 1, "message": "Photoset not found"})
+			return
+		}
+		var ids []string
+		for id, ph := range f.photos {
+			for _, a := range ph.Albums {
+				if a == q.Get("photoset_id") {
+					ids = append(ids, id)
+				}
+			}
+		}
+		sort.Strings(ids)
+		list := []any{}
+		for _, id := range ids {
+			list = append(list, map[string]any{"id": id})
+		}
+		enc.Encode(ok(map[string]any{"photoset": map[string]any{"page": 1, "pages": 1, "photo": list}}))
 	case "flickr.photosets.getInfo":
 		if _, found := f.sets[q.Get("photoset_id")]; !found {
 			enc.Encode(map[string]any{"stat": "fail", "code": 1, "message": "Photoset not found"})

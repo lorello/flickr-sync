@@ -8,6 +8,7 @@
 package report
 
 import (
+	"encoding/json"
 	"fmt"
 	"io"
 	"os"
@@ -120,6 +121,9 @@ func (r *Report) Done(a store.Action, c store.CaseRec) {
 	if err := r.appendBlock(line + "\n"); err != nil {
 		r.logf("journal: %v", err)
 	}
+	if a.Kind == store.KindAutoAlbums {
+		return // non e' un caso: niente task né blocchi DOING
+	}
 	var err error
 	switch a.Status {
 	case "done", "undone":
@@ -208,6 +212,9 @@ func actionPhotos(a store.Action, c store.CaseRec) []string {
 // actionText descrive l'azione linkando ogni foto coinvolta (titolo come
 // testo del link), su una sola riga.
 func actionText(a store.Action, c store.CaseRec) string {
+	if a.Kind == store.KindAutoAlbums {
+		return autoAlbumsText(a, c)
+	}
 	if a.Status != "done" {
 		return describe(a.Status, c.Decision.Kind) + " " + links(c, actionPhotos(a, c))
 	}
@@ -634,4 +641,52 @@ func rewrite(path, content string) error {
 		return err
 	}
 	return os.Rename(tmp.Name(), path)
+}
+
+// autoAlbumsText: riga journal di uno svuotamento degli album automatici.
+func autoAlbumsText(a store.Action, c store.CaseRec) string {
+	if a.Status == "undone" || a.Status == "undo_partial" {
+		var ids []string
+		for _, st := range a.Steps {
+			ids = append(ids, st.PhotoID)
+		}
+		verb := "rimesse negli album automatici le foto "
+		if a.Status == "undo_partial" {
+			verb = "annullamento interrotto a metà, da rimettere negli album automatici le foto "
+		}
+		return verb + links(c, ids)
+	}
+	var order []string
+	byAlbum := map[string][]string{}
+	for _, st := range a.Steps {
+		if !st.Done {
+			continue
+		}
+		var v struct {
+			Title string `json:"title"`
+		}
+		_ = json.Unmarshal(st.Before, &v)
+		if _, ok := byAlbum[v.Title]; !ok {
+			order = append(order, v.Title)
+		}
+		byAlbum[v.Title] = append(byAlbum[v.Title], st.PhotoID)
+	}
+	var parts []string
+	for _, t := range order {
+		ids := byAlbum[t]
+		n := fmt.Sprintf("tolte %d foto", len(ids))
+		if len(ids) == 1 {
+			n = "tolta 1 foto"
+		}
+		parts = append(parts, fmt.Sprintf("%s dall'album automatico '%s': %s", n, t, links(c, ids)))
+	}
+	txt := strings.Join(parts, "; ")
+	if a.Status != "done" {
+		pre := "svuotamento album automatici interrotto a metà"
+		if txt != "" {
+			pre += ", " + txt
+		}
+		txt = pre + " — il resto al prossimo giro"
+	}
+	return txt
 }

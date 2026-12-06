@@ -30,6 +30,7 @@ const (
 	ModeManual        = "manual"
 	ModeAuto          = "auto"
 	KindAlbumsCleanup = "albums-cleanup"
+	KindAutoAlbums    = "auto-albums"
 )
 
 // CaseRec e' lo stato di un caso (uno per foto base; ID == Base).

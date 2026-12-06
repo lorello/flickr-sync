@@ -113,7 +113,8 @@ func (f *fake) writes() []string {
 	var w []string
 	for _, c := range f.calls {
 		if !strings.HasPrefix(c, "Snapshot") && !strings.HasPrefix(c, "DownloadOriginal") && !strings.HasPrefix(c, "CheckPerms") &&
-			!strings.HasPrefix(c, "FindByBase") && !strings.HasPrefix(c, "FindAlbumByTitle") && !strings.HasPrefix(c, "AlbumExists") {
+			!strings.HasPrefix(c, "FindByBase") && !strings.HasPrefix(c, "FindAlbumByTitle") && !strings.HasPrefix(c, "AlbumExists") &&
+			!strings.HasPrefix(c, "AlbumIDsByTitle") && !strings.HasPrefix(c, "AlbumPhotoIDs") {
 			w = append(w, c)
 		}
 	}
@@ -1077,4 +1078,34 @@ func TestUndoAddToAlbumIdempotent(t *testing.T) {
 	if strings.Contains(strings.Join(v.f.writes(), "|"), "RemoveFromAlbum s2c") {
 		t.Fatalf("must not remove: %v", v.f.writes())
 	}
+}
+
+func (f *fake) AlbumIDsByTitle(_ context.Context, title string) ([]string, error) {
+	if err := f.rec("AlbumIDsByTitle", title); err != nil {
+		return nil, err
+	}
+	var ids []string
+	for id, t := range f.sets {
+		if strings.EqualFold(strings.TrimSpace(t), strings.TrimSpace(title)) {
+			ids = append(ids, id)
+		}
+	}
+	sort.Strings(ids)
+	return ids, nil
+}
+
+func (f *fake) AlbumPhotoIDs(_ context.Context, albumID string) ([]string, error) {
+	if err := f.rec("AlbumPhotoIDs", albumID); err != nil {
+		return nil, err
+	}
+	var ids []string
+	for id, p := range f.photos {
+		for _, a := range p.Albums {
+			if a.ID == albumID {
+				ids = append(ids, id)
+			}
+		}
+	}
+	sort.Strings(ids)
+	return ids, nil
 }

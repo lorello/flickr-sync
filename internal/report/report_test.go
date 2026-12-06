@@ -476,3 +476,35 @@ func TestProposalLine(t *testing.T) {
 		t.Fatalf("got\n%q\nwant\n%q", got, want)
 	}
 }
+
+func TestJournalAutoAlbumsLine(t *testing.T) {
+	r, _, dir := setup(t)
+	c := store.CaseRec{ID: "auto-albums", Base: "auto-albums"}
+	r.Done(store.Action{ID: "a0031", CaseID: "auto-albums", Status: "done", Kind: store.KindAutoAlbums, Steps: []store.Step{
+		{Op: "remove_from_album", PhotoID: "1", Done: true, Before: []byte(`{"album_id":"A","title":"Auto caricamento"}`)},
+		{Op: "remove_from_album", PhotoID: "2", Done: true, Before: []byte(`{"album_id":"A","title":"Auto caricamento"}`)}}}, c)
+	got := read(t, filepath.Join(dir, "2026_10_28.md"))
+	want := agent + "\t\t- flickr-sync: tolte 2 foto dall'album automatico 'Auto caricamento': [1](https://www.flickr.com/photos/lorello/1), [2](https://www.flickr.com/photos/lorello/2) (azione #a0031, undo: `flickr-sync undo a0031`)\n"
+	if got != want {
+		t.Fatalf("got\n%q\nwant\n%q", got, want)
+	}
+}
+
+func TestJournalAutoAlbumsPartialAndUndone(t *testing.T) {
+	r, _, dir := setup(t)
+	c := store.CaseRec{ID: "auto-albums", Base: "auto-albums"}
+	steps := []store.Step{
+		{Op: "remove_from_album", PhotoID: "1", Done: true, Before: []byte(`{"album_id":"A","title":"Auto caricamento"}`)},
+		{Op: "remove_from_album", PhotoID: "2", Before: []byte(`{"album_id":"B","title":"Auto Upload"}`)}}
+	r.Done(store.Action{ID: "a0032", CaseID: "auto-albums", Status: "partial", Kind: store.KindAutoAlbums, Steps: steps}, c)
+	undone := []store.Step{steps[0], steps[1]}
+	undone[0].Done = false
+	r.Done(store.Action{ID: "a0032", CaseID: "auto-albums", Status: "undone", Kind: store.KindAutoAlbums, Steps: undone}, c)
+	got := read(t, filepath.Join(dir, "2026_10_28.md"))
+	want := agent +
+		"\t\t- flickr-sync: svuotamento album automatici interrotto a metà, tolta 1 foto dall'album automatico 'Auto caricamento': [1](https://www.flickr.com/photos/lorello/1) — il resto al prossimo giro (azione #a0032, undo: `flickr-sync undo a0032`)\n" +
+		"\t\t- flickr-sync: rimesse negli album automatici le foto [1](https://www.flickr.com/photos/lorello/1), [2](https://www.flickr.com/photos/lorello/2) (azione #a0032)\n"
+	if got != want {
+		t.Fatalf("got\n%q\nwant\n%q", got, want)
+	}
+}
