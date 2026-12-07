@@ -848,7 +848,8 @@ func TestNothingYetReevaluatedThenExpires(t *testing.T) {
 		t.Fatalf("%+v", c)
 	}
 
-	// altro file, mai su Flickr: dopo 7 giorni dalla mtime diventa skipped
+	// altro file, mai su Flickr: l'app Flickr puo' caricare con mesi di
+	// ritardo, si aspetta 120 giorni dalla mtime prima di skipped
 	other := "PXL_20260914_101010100"
 	h.file(other+"~2.jpg", []byte("c"), t0.Add(-time.Hour))
 	h.mustRun("scan")
@@ -857,7 +858,103 @@ func TestNothingYetReevaluatedThenExpires(t *testing.T) {
 	}
 	h.now = t0.Add(8 * 24 * time.Hour)
 	h.mustRun("scan")
+	if c := h.caseRec(other); c.Status != "nothing-yet" {
+		t.Fatalf("dopo 8 giorni: %+v", c)
+	}
+	h.now = t0.Add(121 * 24 * time.Hour)
+	h.mustRun("scan")
+	if c := h.caseRec(other); c.Status != "skipped" || !strings.Contains(c.Decision.Reason, "entro 120 giorni") {
+		t.Fatalf("dopo 121 giorni: %+v", c)
+	}
+}
+
+func TestNothingYetWindowFromEnv(t *testing.T) {
+	t.Setenv("FLICKRSYNC_NOTHING_YET_DAYS", "10")
+	h := newHarness(t)
+	h.file(base+"~2.jpg", []byte("c"), t0.Add(-time.Hour))
+	h.mustRun("scan")
+	h.now = t0.Add(11 * 24 * time.Hour)
+	h.mustRun("scan")
+	if c := h.caseRec(base); c.Status != "skipped" || !strings.Contains(c.Decision.Reason, "entro 10 giorni") {
+		t.Fatalf("%+v", c)
+	}
+}
+
+func TestNothingYetWindowEnvInvalid(t *testing.T) {
+	t.Setenv("FLICKRSYNC_NOTHING_YET_DAYS", "zero")
+	h := newHarness(t)
+	h.file(base+"~2.jpg", []byte("c"), t0.Add(-time.Hour))
+	if code, _, errOut := h.run("scan"); code != exitErr || !strings.Contains(errOut, "FLICKRSYNC_NOTHING_YET_DAYS") {
+		t.Fatalf("code %d %q", code, errOut)
+	}
+}
+
+// dopo la prima settimana un nothing-yet si ricontrolla una volta al giorno,
+// non a ogni scan: ogni controllo e' una ricerca su Flickr.
+func TestNothingYetDailyAfterFirstWeek(t *testing.T) {
+	h := newHarness(t)
+	h.file(base+"~2.jpg", []byte("c"), t0.Add(-time.Hour))
+	h.mustRun("scan")
+	const search = "flickr.photos.search"
+	n := h.f.callCount(search)
+	h.now = t0.Add(2 * time.Hour) // prima settimana: a ogni scan
+	h.mustRun("scan")
+	if got := h.f.callCount(search); got <= n {
+		t.Fatalf("prima settimana: nessuna ricerca (%d)", got)
+	}
+	h.now = t0.Add(8 * 24 * time.Hour)
+	h.mustRun("scan")
+	n = h.f.callCount(search)
+	if c := h.caseRec(base); !c.Updated.Equal(h.now) {
+		t.Fatalf("non rivalutato a 8 giorni: %+v", c)
+	}
+	h.now = t0.Add(8*24*time.Hour + 5*time.Hour)
+	h.mustRun("scan")
+	if got := h.f.callCount(search); got != n {
+		t.Fatalf("ricontrollato prima di 24 ore: %d ricerche, attese %d", got, n)
+	}
+	h.now = t0.Add(9*24*time.Hour + time.Minute)
+	h.f.add(fphoto{ID: "200", Title: base + "~2", Public: true})
+	h.f.add(fphoto{ID: "100", Title: base, Public: true})
+	h.mustRun("scan")
+	if c := h.caseRec(base); c.Status != "pending" || c.Decision.Row != 1 {
+		t.Fatalf("dopo 24 ore: %+v", c)
+	}
+}
+
+// i casi chiusi per scadenza con una finestra piu' corta (prima 7 giorni)
+// tornano nothing-yet se il file e' ancora dentro la finestra attuale.
+func TestExpiredNothingReopened(t *testing.T) {
+	h := newHarness(t)
+	h.file(base+"~2.jpg", []byte("c"), t0.Add(-time.Hour))
+	other := "PXL_20260914_101010100"
+	h.file(other+"~2.jpg", []byte("c"), t0.Add(-200*24*time.Hour))
+	t.Setenv("FLICKRSYNC_NOTHING_YET_DAYS", "7")
+	h.mustRun("scan")
+	h.now = t0.Add(10 * 24 * time.Hour)
+	h.mustRun("scan")
+	if c := h.caseRec(base); c.Status != "skipped" {
+		t.Fatalf("finestra 7 giorni: %+v", c)
+	}
+	os.Unsetenv("FLICKRSYNC_NOTHING_YET_DAYS")
+	h.now = h.now.Add(time.Hour) // chiuso da un'ora: cadenza giornaliera, non ancora
+	h.mustRun("scan")
+	if c := h.caseRec(base); c.Status != "skipped" {
+		t.Fatalf("riaperto prima di 24 ore: %+v", c)
+	}
+	h.now = h.now.Add(24 * time.Hour)
+	h.mustRun("scan")
+	if c := h.caseRec(base); c.Status != "nothing-yet" {
+		t.Fatalf("non riaperto: %+v", c)
+	}
 	if c := h.caseRec(other); c.Status != "skipped" {
+		t.Fatalf("fuori finestra riaperto: %+v", c)
+	}
+	h.f.add(fphoto{ID: "200", Title: base + "~2", Public: true})
+	h.f.add(fphoto{ID: "100", Title: base, Public: true})
+	h.now = h.now.Add(25 * time.Hour)
+	h.mustRun("scan")
+	if c := h.caseRec(base); c.Status != "pending" || c.Decision.Row != 1 {
 		t.Fatalf("%+v", c)
 	}
 }

@@ -43,7 +43,16 @@ const (
 
 	approveKey       = "approve"
 	statusNothingYet = "nothing-yet"
-	nothingYetMax    = 7 * 24 * time.Hour
+	// L'app Flickr puo' caricare le foto con mesi di ritardo: un caso senza
+	// foto su Flickr resta nothing-yet per nothingYetDays giorni dalla mtime
+	// del file (FLICKRSYNC_NOTHING_YET_DAYS per cambiarlo). Nella prima
+	// settimana si ricontrolla a ogni scan, poi una volta al giorno: ogni
+	// controllo e' una ricerca su Flickr.
+	nothingYetDays   = 120
+	nothingYetEnv    = "FLICKRSYNC_NOTHING_YET_DAYS"
+	nothingYetFresh  = 7 * 24 * time.Hour
+	nothingYetEvery  = 24 * time.Hour
+	reasonExpiredTag = " (nessun caricamento entro "
 	reasonUserSkip   = "saltato dall'utente"
 	reasonVanished   = "file locale sparito"
 )
@@ -83,6 +92,39 @@ type app struct {
 	st                       *store.Store
 	rep                      *report.Report
 	fc                       *flickr.Client
+	nothingYetMax            time.Duration
+}
+
+// nothingYetWindow: finestra di attesa dei casi nothing-yet, da
+// FLICKRSYNC_NOTHING_YET_DAYS (giorni interi > 0) o nothingYetDays.
+func nothingYetWindow() (time.Duration, error) {
+	days := nothingYetDays
+	if v := os.Getenv(nothingYetEnv); v != "" {
+		n, err := strconv.Atoi(v)
+		if err != nil || n < 1 {
+			return 0, fmt.Errorf("%s=%q: servono giorni interi maggiori di 0", nothingYetEnv, v)
+		}
+		days = n
+	}
+	return time.Duration(days) * 24 * time.Hour, nil
+}
+
+// expiredNothing: caso chiuso perche' nessuna foto e' arrivata su Flickr in
+// tempo, ma il file e' ancora dentro la finestra attuale (che e' stata
+// allungata): torna a essere ricontrollato.
+func (a *app) expiredNothing(c store.CaseRec) bool {
+	return c.Status == "skipped" && c.Decision.Kind == decide.Nothing && c.Decision.Row == 0 &&
+		strings.Contains(c.Decision.Reason, reasonExpiredTag) &&
+		c.Live != nil && a.now().Sub(c.Live.Event.File.ModTime) < a.nothingYetMax
+}
+
+// nothingYetDue: nella prima settimana dalla mtime sempre; dopo, solo se
+// l'ultima valutazione ha almeno 24 ore.
+func (a *app) nothingYetDue(c store.CaseRec) bool {
+	if c.Live == nil || a.now().Sub(c.Live.Event.File.ModTime) < nothingYetFresh {
+		return true
+	}
+	return a.now().Sub(c.Updated) >= nothingYetEvery
 }
 
 func main() {
@@ -158,6 +200,12 @@ func (a *app) run(ctx context.Context, args []string) int {
 		return exitErr
 	}
 
+	w, err := nothingYetWindow()
+	if err != nil {
+		fmt.Fprintf(a.stderr, "flickr-sync: %v\n", err)
+		return exitErr
+	}
+	a.nothingYetMax = w
 	st, err := store.Open(a.root)
 	if err != nil {
 		fmt.Fprintf(a.stderr, "flickr-sync: %v\n", err)
@@ -752,11 +800,11 @@ func (a *app) evaluate(ctx context.Context, base string, ev local.Event, old *st
 	status := statusFor(d.Kind)
 	if d.Kind == decide.Nothing && d.Row == 0 {
 		// ne' originale ne' copia (o originale riscritto non presente) su
-		// Flickr: forse non ancora caricati, si riprova per 7 giorni.
-		if a.now().Sub(ev.File.ModTime) < nothingYetMax {
+		// Flickr: forse non ancora caricati, si riprova per a.nothingYetMax.
+		if a.now().Sub(ev.File.ModTime) < a.nothingYetMax {
 			status = statusNothingYet
 		} else {
-			d.Reason += " (nessun caricamento entro 7 giorni)"
+			d.Reason += fmt.Sprintf("%s%d giorni)", reasonExpiredTag, int(a.nothingYetMax/(24*time.Hour)))
 		}
 	}
 	afterUndo := false
@@ -1062,10 +1110,16 @@ func (a *app) cmdScan(ctx context.Context, args []string) error {
 	for b := range evs {
 		todo[b] = true
 	}
-	// wait e nothing-yet si rivalutano a ogni scan
+	// wait si rivaluta a ogni scan; nothing-yet (e i casi scaduti con una
+	// finestra piu' corta) secondo nothingYetDue
 	for _, c := range cases {
-		if c.Status == "wait" || c.Status == statusNothingYet {
+		switch {
+		case c.Status == "wait":
 			todo[c.ID] = true
+		case c.Status == statusNothingYet || a.expiredNothing(c):
+			if a.nothingYetDue(c) {
+				todo[c.ID] = true
+			}
 		}
 	}
 
@@ -1108,7 +1162,7 @@ func (a *app) cmdScan(ctx context.Context, args []string) error {
 		var ev local.Event
 		forceAsk := false
 		switch {
-		case exists && (old.Status == "wait" || old.Status == statusNothingYet) && len(evs[b]) == 0:
+		case exists && (old.Status == "wait" || old.Status == statusNothingYet || a.expiredNothing(old)) && len(evs[b]) == 0:
 			e, err := refreshEvent(old)
 			if errors.Is(err, os.ErrNotExist) {
 				old.Status, old.Updated = "skipped", a.now()
