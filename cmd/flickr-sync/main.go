@@ -129,8 +129,8 @@ func (a *app) nothingYetDue(c store.CaseRec) bool {
 
 func main() {
 	home, _ := os.UserHomeDir()
-	a := &app{stdout: os.Stdout, stderr: os.Stderr, now: time.Now, newClient: flickr.NewFromEnv,
-		notify: report.NotifySend, home: home}
+	// notify nil: lo sceglie run dopo --env-file (Telegram se configurato)
+	a := &app{stdout: os.Stdout, stderr: os.Stderr, now: time.Now, newClient: flickr.NewFromEnv, home: home}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	code := a.run(ctx, os.Args[1:])
 	stop()
@@ -163,8 +163,21 @@ func (a *app) run(ctx context.Context, args []string) int {
 	gf.StringVar(&a.root, "root", filepath.Join(a.home, ".local/share/flickr-sync"), "cartella di stato")
 	gf.StringVar(&a.source, "source", filepath.Join(a.home, "Inbox/Pixello DCIM"), "cartella Syncthing delle foto")
 	gf.StringVar(&a.journalDir, "journal-dir", filepath.Join(a.home, "Documenti/Logseq/journals"), "cartella journal Logseq")
+	envFile := gf.String("env-file", "", "file KEY=valore da caricare nell'ambiente (secret swarm)")
 	if err := gf.Parse(args); err != nil {
 		return exitErr
+	}
+	if *envFile != "" {
+		if err := loadEnvFile(*envFile); err != nil {
+			fmt.Fprintf(a.stderr, "flickr-sync: %v\n", err)
+			return exitErr
+		}
+	}
+	if a.notify == nil {
+		a.notify = report.NotifySend
+		if tok, chat := os.Getenv("TELEGRAM_BOT_TOKEN"), os.Getenv("TELEGRAM_CHAT_ID"); tok != "" && chat != "" {
+			a.notify = report.Telegram(report.TelegramAPI, tok, chat, nil)
+		}
 	}
 	rest := gf.Args()
 	if len(rest) == 0 {
@@ -232,6 +245,9 @@ func (a *app) run(ctx context.Context, args []string) int {
 			return exitAuth
 		}
 		fmt.Fprintf(a.stderr, "flickr-sync: %v\n", err)
+		if cmd == "scan" { // giro automatico: nessuno guarda l'uscita
+			a.rep.Error(err.Error())
+		}
 		var ce *codeErr
 		if errors.As(err, &ce) {
 			return ce.code
@@ -1825,4 +1841,29 @@ func (a *app) cmdAutoAlbums(ctx context.Context, args []string) error {
 		a.out("%d rimaste al prossimo giro (--limit)", res.Remaining)
 	}
 	return err
+}
+
+// loadEnvFile carica righe KEY=valore (anche "export KEY=valore"; righe
+// vuote e # ignorate) senza sovrascrivere variabili gia' presenti. Il valore
+// e' preso cosi' com'e', fino a fine riga.
+func loadEnvFile(path string) error {
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return fmt.Errorf("file segreti: %w", err)
+	}
+	for _, line := range strings.Split(string(b), "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		line = strings.TrimPrefix(line, "export ")
+		k, v, ok := strings.Cut(line, "=")
+		if !ok || k == "" {
+			continue
+		}
+		if _, set := os.LookupEnv(k); !set {
+			os.Setenv(k, v)
+		}
+	}
+	return nil
 }

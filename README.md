@@ -117,3 +117,11 @@ L'app mobile Flickr mette ogni foto caricata negli album "Auto caricamento" / "A
 - `flickr-sync auto-albums` elenca le foto da togliere; `--yes` le toglie (rifiutato in dry-run), `--limit N` al massimo N.
 - In `mode auto` ogni `scan` toglie fino a 100 foto per giro: l'arretrato si smaltisce un po' alla volta.
 - Ogni giro è UNA azione (`auto-albums`) nel journal con link alle foto, annullabile con `flickr-sync undo <azione>`. Quando l'album si svuota Flickr lo cancella: l'undo delle foto di un album cancellato fallisce (l'app lo ricrea al caricamento successivo).
+
+## Swarm (dal 2026-12)
+
+Gira come job orario nello swarm di casa (stack `flickr-sync/` in `homelab-swarm`), solo su calcifer: un solo nodo scrive lo stato, Syncthing (`agenti-state`) ne tiene la copia. Immagine `ghcr.io/lorello/flickr-sync:sha-<commit>`, costruita da GitHub Actions a ogni push.
+
+- `--env-file FILE`: righe `KEY=valore` (anche `export KEY=valore`) caricate nell'ambiente senza sovrascrivere quelle già presenti. Nel container è il secret swarm.
+- Avvisi: con `TELEGRAM_BOT_TOKEN` e `TELEGRAM_CHAT_ID` vanno al bot Telegram, altrimenti `notify-send`. Uno `scan` fallito manda sempre un avviso (`scan fallito: ...`); i comandi interattivi no.
+- Le unit in `deploy/` (timer systemd su eboshi con `personal-secrets-load`) restano come alternativa locale: mai attive insieme al job swarm.

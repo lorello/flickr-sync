@@ -1136,3 +1136,41 @@ func TestStatusAndPlanShowNothingYet(t *testing.T) {
 		t.Fatalf("%q", out)
 	}
 }
+
+// ---- swarm: file segreti e avvisi ----
+
+func TestEnvFileLoaded(t *testing.T) {
+	t.Setenv("FS_TEST_KEEP", "dall'ambiente")
+	os.Unsetenv("FS_TEST_NEW")
+	t.Cleanup(func() { os.Unsetenv("FS_TEST_NEW") })
+	p := filepath.Join(t.TempDir(), "env")
+	os.WriteFile(p, []byte("# commento\n\nFS_TEST_NEW=a=b c\nexport FS_TEST_KEEP=dal file\nriga senza uguale\n"), 0o600)
+	h := newHarness(t)
+	h.mustRun("--env-file", p, "status")
+	if os.Getenv("FS_TEST_NEW") != "a=b c" || os.Getenv("FS_TEST_KEEP") != "dall'ambiente" {
+		t.Fatalf("%q %q", os.Getenv("FS_TEST_NEW"), os.Getenv("FS_TEST_KEEP"))
+	}
+}
+
+func TestEnvFileMissingFails(t *testing.T) {
+	h := newHarness(t)
+	code, _, errOut := h.run("--env-file", filepath.Join(t.TempDir(), "manca"), "status")
+	if code != exitErr || !strings.Contains(errOut, "manca") {
+		t.Fatalf("%d %q", code, errOut)
+	}
+}
+
+func TestScanErrorNotified(t *testing.T) {
+	h := newHarness(t)
+	h.source = filepath.Join(t.TempDir(), "non-esiste")
+	code, _, _ := h.run("scan")
+	if code != exitErr || len(h.notes) != 1 || !strings.Contains(h.notes[0], "scan fallito") {
+		t.Fatalf("%d %q", code, h.notes)
+	}
+	// i comandi interattivi non mandano avvisi: l'errore lo vede chi li lancia
+	h.notes = nil
+	h.run("show", "nessuno")
+	if len(h.notes) != 0 {
+		t.Fatalf("%q", h.notes)
+	}
+}
