@@ -78,6 +78,7 @@ comandi:
                                         lo fa anche ogni scan, al massimo 100 per giro
                                         dagli album della foto che resta e da mettere
                                         nell'album "Cestino flickr-sync" (azioni già fatte)
+  trash-page                            rigenera cestino.html (cestino: perché, cosa si è tenuto, undo)
   status                                modalità, conteggi, permessi del token
 `
 
@@ -206,6 +207,7 @@ func (a *app) run(ctx context.Context, args []string) int {
 
 		"albums-cleanup": {a.cmdAlbumsCleanup, true},
 		"auto-albums":    {a.cmdAutoAlbums, true},
+		"trash-page":     {a.cmdTrashPage, true},
 	}
 	c, ok := cmds[cmd]
 	if !ok {
@@ -1263,6 +1265,9 @@ func (a *app) cmdScan(ctx context.Context, args []string) error {
 			}
 			a.warn("album automatici: %v", err)
 		}
+	}
+	if err := a.writeTrashPage(ctx); err != nil {
+		a.warn("pagina del cestino: %v", err)
 	}
 	a.purgeReminder()
 	a.approveTask()

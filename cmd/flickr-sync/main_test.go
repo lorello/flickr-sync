@@ -178,6 +178,7 @@ func (f *fakeFlickr) serve(w http.ResponseWriter, r *http.Request) {
 		}
 		enc.Encode(ok(map[string]any{"photo": map[string]any{
 			"id": p.ID, "owner": map[string]any{"nsid": owner}, "originalformat": "jpg", "views": fmt.Sprint(p.Views),
+			"server": "65535", "secret": "s" + p.ID,
 			"title": map[string]any{"_content": p.Title}, "description": map[string]any{"_content": p.Desc},
 			"visibility": map[string]any{"ispublic": pub, "isfriend": 0, "isfamily": 0},
 			"dates":      map[string]any{"taken": "2026-09-13 18:23:29", "takengranularity": "0", "posted": fmt.Sprint(posted), "lastupdate": "1757780000"},
@@ -1172,5 +1173,65 @@ func TestScanErrorNotified(t *testing.T) {
 	h.run("show", "nessuno")
 	if len(h.notes) != 0 {
 		t.Fatalf("%q", h.notes)
+	}
+}
+
+// ---- pagina del cestino ----
+
+func TestTrashPageWrittenAfterScan(t *testing.T) {
+	h := newHarness(t)
+	h.row1()
+	h.mustRun("mode", "auto")
+	h.mustRun("scan")
+	b, err := os.ReadFile(filepath.Join(h.root, "cestino.html"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	page := string(b)
+	for _, want := range []string{
+		"https://live.staticflickr.com/65535/100_s100_q.jpg", // cestinata
+		"https://live.staticflickr.com/65535/200_s200_q.jpg", // tenuta
+		"https://www.flickr.com/photos/lorello/100",
+		"https://www.flickr.com/photos/lorello/200",
+		"flickr-sync undo a0001",
+		base,
+		"si tiene la copia",
+		"1 foto nel cestino",
+	} {
+		if !strings.Contains(page, want) {
+			t.Errorf("manca %q", want)
+		}
+	}
+	// una sola chiamata (getInfo) per miniatura, niente Snapshot completo
+	os.Remove(filepath.Join(h.root, "thumbs.json"))
+	ctxs, infos := h.f.callCount("flickr.photos.getAllContexts"), h.f.callCount("flickr.photos.getInfo")
+	h.mustRun("trash-page")
+	if h.f.callCount("flickr.photos.getAllContexts") != ctxs || h.f.callCount("flickr.photos.getInfo") != infos+2 {
+		t.Fatalf("chiamate per la pagina: contexts %d->%d, getInfo %d->%d", ctxs,
+			h.f.callCount("flickr.photos.getAllContexts"), infos, h.f.callCount("flickr.photos.getInfo"))
+	}
+	// annullata: sparisce dalla pagina; miniature dalla cache, nessun getInfo per la pagina
+	h.mustRun("undo", "a0001")
+	n := h.f.callCount("flickr.photos.getInfo")
+	h.mustRun("trash-page")
+	b, _ = os.ReadFile(filepath.Join(h.root, "cestino.html"))
+	if strings.Contains(string(b), "undo a0001") || !strings.Contains(string(b), "0 foto nel cestino") {
+		t.Fatalf("pagina dopo undo:\n%s", b)
+	}
+	if got := h.f.callCount("flickr.photos.getInfo"); got != n {
+		t.Fatalf("getInfo per la pagina con cestino vuoto: %d -> %d", n, got)
+	}
+}
+
+func TestTrashPageEscapesText(t *testing.T) {
+	page := renderTrashPage(t0, []trashEntry{{
+		ActionID: "a0009", CaseID: "<script>x</script>", Reason: "a & b",
+		At: t0, Trashed: []trashPhoto{{ID: "1"}}, Kept: []trashPhoto{{ID: "2", Thumb: "https://live.staticflickr.com/1/2_s_q.jpg"}},
+	}})
+	if strings.Contains(page, "<script>x") || !strings.Contains(page, "a &amp; b") {
+		t.Fatalf("%s", page)
+	}
+	if !strings.Contains(page, "anteprima non disponibile") {
+		t.Fatalf("foto senza miniatura: %s", page)
 	}
 }

@@ -450,3 +450,30 @@ func (s *Store) SetTrashAlbum(id string) error {
 	defer s.mu.Unlock()
 	return s.saveJSON("trash-album.json", struct{ AlbumID string }{id})
 }
+
+// ---- thumbs.json ----
+
+// Thumbs: cache id foto -> URL miniatura (pagina del cestino).
+func (s *Store) Thumbs() map[string]string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var v struct{ Thumbs map[string]string }
+	_ = s.loadJSON("thumbs.json", &v)
+	if v.Thumbs == nil {
+		v.Thumbs = map[string]string{}
+	}
+	return v.Thumbs
+}
+
+func (s *Store) SetThumbs(m map[string]string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.saveJSON("thumbs.json", struct{ Thumbs map[string]string }{m})
+}
+
+// WriteFile scrive un file nella cartella di stato (atomico).
+func (s *Store) WriteFile(name string, data []byte) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.writeAtomic(name, data)
+}

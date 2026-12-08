@@ -125,3 +125,7 @@ Gira come job orario nello swarm di casa (stack `flickr-sync/` in `homelab-swarm
 - `--env-file FILE`: righe `KEY=valore` (anche `export KEY=valore`) caricate nell'ambiente senza sovrascrivere quelle già presenti. Nel container è il secret swarm.
 - Avvisi: con `TELEGRAM_BOT_TOKEN` e `TELEGRAM_CHAT_ID` vanno al bot Telegram, altrimenti `notify-send`. Uno `scan` fallito manda sempre un avviso (`scan fallito: ...`); i comandi interattivi no.
 - Le unit in `deploy/` (timer systemd su eboshi con `personal-secrets-load`) restano come alternativa locale: mai attive insieme al job swarm.
+
+## Pagina del cestino
+
+A fine `scan` (e con `trash-page`) si rigenera `cestino.html` nella cartella di stato: ogni foto cestinata e non ancora cancellata, con motivo, foto tenuta al suo posto, anteprime, link a Flickr, comando `undo` e data da cui il purge la può cancellare. Le miniature vengono da `flickr.photos.getInfo` (una chiamata per foto, al massimo 300 nuove per giro) e restano in cache in `thumbs.json`. Gli URL delle miniature contengono il secret anche per le foto private: la pagina è un file locale, da non pubblicare.

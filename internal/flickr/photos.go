@@ -93,6 +93,7 @@ type Photo struct {
 // Snapshot e' lo stato completo di una foto Flickr.
 type Snapshot struct {
 	ID, Title, Description string
+	Server, Secret         string // per l'URL della miniatura (ThumbURL)
 	Owner                  string // nsid del proprietario
 	Tags                   []Tag
 	Privacy                Privacy
@@ -226,6 +227,8 @@ func (c *Client) snapshot(ctx context.Context, id string) (Snapshot, error) {
 		Uploaded:         unixOrZero(dates["posted"]),
 		LastUpdate:       unixOrZero(dates["lastupdate"]),
 		OriginalFormat:   asStr(info["originalformat"]),
+		Server:           asStr(info["server"]),
+		Secret:           asStr(info["secret"]),
 		PermComment:      -1,
 		PermAddMeta:      -1,
 	}
@@ -344,4 +347,27 @@ func (c *Client) CheckPerms(ctx context.Context) (string, error) {
 		return "", errors.New("flickr: checkToken response lacks perms")
 	}
 	return perms, nil
+}
+
+// ThumbURL: miniatura quadrata 150px della foto ("" se mancano server o
+// secret). Per le foto private l'URL contiene il secret: non pubblicarlo.
+func (s Snapshot) ThumbURL() string {
+	if s.Server == "" || s.Secret == "" {
+		return ""
+	}
+	return "https://live.staticflickr.com/" + s.Server + "/" + s.ID + "_" + s.Secret + "_q.jpg"
+}
+
+// ThumbURL legge solo getInfo (una chiamata, non lo Snapshot completo) e
+// restituisce l'URL della miniatura quadrata ("" se mancano server o secret).
+func (c *Client) ThumbURL(ctx context.Context, id string) (string, error) {
+	res, err := c.call(ctx, "flickr.photos.getInfo", map[string]string{"photo_id": id}, false)
+	if err != nil {
+		return "", c.permanent(ctx, err)
+	}
+	info := obj(res["photo"])
+	if info == nil {
+		return "", errors.New("flickr: getInfo response lacks photo")
+	}
+	return Snapshot{ID: id, Server: asStr(info["server"]), Secret: asStr(info["secret"])}.ThumbURL(), nil
 }
