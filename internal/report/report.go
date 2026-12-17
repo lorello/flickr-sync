@@ -8,7 +8,6 @@
 package report
 
 import (
-	"encoding/json"
 	"fmt"
 	"io"
 	"os"
@@ -110,6 +109,12 @@ func (r *Report) Done(a store.Action, c store.CaseRec) {
 	if photo != "" {
 		link += "(" + PhotoURL(photo) + ")"
 	}
+	if a.Kind == store.KindAutoAlbums {
+		if err := r.autoAlbumsJournal(a); err != nil {
+			r.logf("journal: %v", err)
+		}
+		return // non e' un caso: niente task né blocchi DOING
+	}
 	line := fmt.Sprintf("- flickr-sync: %s (azione #%s", actionText(a, c), a.ID)
 	if a.Status != "undone" {
 		line += fmt.Sprintf(", undo: `flickr-sync undo %s`", a.ID)
@@ -120,9 +125,6 @@ func (r *Report) Done(a store.Action, c store.CaseRec) {
 	}
 	if err := r.appendBlock(line + "\n"); err != nil {
 		r.logf("journal: %v", err)
-	}
-	if a.Kind == store.KindAutoAlbums {
-		return // non e' un caso: niente task né blocchi DOING
 	}
 	var err error
 	switch a.Status {
@@ -212,9 +214,6 @@ func actionPhotos(a store.Action, c store.CaseRec) []string {
 // actionText descrive l'azione linkando ogni foto coinvolta (titolo come
 // testo del link), su una sola riga.
 func actionText(a store.Action, c store.CaseRec) string {
-	if a.Kind == store.KindAutoAlbums {
-		return autoAlbumsText(a, c)
-	}
 	if a.Status != "done" {
 		return describe(a.Status, c.Decision.Kind) + " " + links(c, actionPhotos(a, c))
 	}
@@ -643,50 +642,64 @@ func rewrite(path, content string) error {
 	return os.Rename(tmp.Name(), path)
 }
 
-// autoAlbumsText: riga journal di uno svuotamento degli album automatici.
-func autoAlbumsText(a store.Action, c store.CaseRec) string {
-	if a.Status == "undone" || a.Status == "undo_partial" {
-		var ids []string
-		for _, st := range a.Steps {
-			ids = append(ids, st.PhotoID)
-		}
-		verb := "rimesse negli album automatici le foto "
-		if a.Status == "undo_partial" {
-			verb = "annullamento interrotto a metà, da rimettere negli album automatici le foto "
-		}
-		return verb + links(c, ids)
+// autoAlbumsSummary: riga di riepilogo giornaliero degli album automatici
+// (una sola riga al giorno, riscritta a ogni giro: senza link alle foto, che
+// restano nel registro azioni, `flickr-sync log` e `flickr-sync undo`).
+var autoAlbumsSummary = regexp.MustCompile("^([ \\t]*)- flickr-sync: album automatici: oggi tolte (\\d+) foto in (\\d+) gir[oi] \\(azion[ei] #([^ ,–]+)(?:–#([^ ,]+))?,")
+
+func autoAlbumsSummaryLine(n, giri int, first, last string) string {
+	g, az := "giri", "azioni #"+first+"–#"+last
+	if giri == 1 {
+		g, az = "giro", "azione #"+first
 	}
-	var order []string
-	byAlbum := map[string][]string{}
-	for _, st := range a.Steps {
-		if !st.Done {
+	return fmt.Sprintf("- flickr-sync: album automatici: oggi tolte %d foto in %d %s (%s, undo di un giro: `flickr-sync undo <azione>`)", n, giri, g, az)
+}
+
+// autoAlbumsJournal: un giro eseguito (anche a meta') aggiorna il riepilogo
+// del giorno; un annullamento scrive una riga breve, senza link.
+func (r *Report) autoAlbumsJournal(a store.Action) error {
+	n := doneCount(a)
+	switch a.Status {
+	case "undone", "undo_partial":
+		txt := fmt.Sprintf("- flickr-sync: album automatici: rimesse %d foto (annullata azione #%s)", len(a.Steps)-n, a.ID)
+		if a.Status == "undo_partial" {
+			txt = fmt.Sprintf("- flickr-sync: album automatici: annullamento interrotto a metà, %d foto ancora da rimettere (azione #%s, `flickr-sync undo %s`)", n, a.ID, a.ID)
+		}
+		return r.appendBlock(txt + "\n")
+	}
+	if n == 0 {
+		return nil
+	}
+	p := r.journalPath(r.now())
+	b, err := os.ReadFile(p)
+	if err != nil && !os.IsNotExist(err) {
+		return err
+	}
+	lines := strings.SplitAfter(string(b), "\n")
+	for i := len(lines) - 1; i >= 0; i-- {
+		m := autoAlbumsSummary.FindStringSubmatch(lines[i])
+		if m == nil {
 			continue
 		}
-		var v struct {
-			Title string `json:"title"`
+		var tot, giri int
+		fmt.Sscan(m[2], &tot)
+		fmt.Sscan(m[3], &giri)
+		nl := ""
+		if strings.HasSuffix(lines[i], "\n") {
+			nl = "\n"
 		}
-		_ = json.Unmarshal(st.Before, &v)
-		if _, ok := byAlbum[v.Title]; !ok {
-			order = append(order, v.Title)
-		}
-		byAlbum[v.Title] = append(byAlbum[v.Title], st.PhotoID)
+		lines[i] = m[1] + autoAlbumsSummaryLine(tot+n, giri+1, m[4], a.ID) + nl
+		return rewrite(p, strings.Join(lines, ""))
 	}
-	var parts []string
-	for _, t := range order {
-		ids := byAlbum[t]
-		n := fmt.Sprintf("tolte %d foto", len(ids))
-		if len(ids) == 1 {
-			n = "tolta 1 foto"
+	return r.appendBlock(autoAlbumsSummaryLine(n, 1, a.ID, a.ID) + "\n")
+}
+
+func doneCount(a store.Action) int {
+	n := 0
+	for _, st := range a.Steps {
+		if st.Done {
+			n++
 		}
-		parts = append(parts, fmt.Sprintf("%s dall'album automatico '%s': %s", n, t, links(c, ids)))
 	}
-	txt := strings.Join(parts, "; ")
-	if a.Status != "done" {
-		pre := "svuotamento album automatici interrotto a metà"
-		if txt != "" {
-			pre += ", " + txt
-		}
-		txt = pre + " — il resto al prossimo giro"
-	}
-	return txt
+	return n
 }

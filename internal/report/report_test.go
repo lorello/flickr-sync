@@ -477,33 +477,40 @@ func TestProposalLine(t *testing.T) {
 	}
 }
 
-func TestJournalAutoAlbumsLine(t *testing.T) {
+func TestJournalAutoAlbumsSummary(t *testing.T) {
 	r, _, dir := setup(t)
 	c := store.CaseRec{ID: "auto-albums", Base: "auto-albums"}
-	r.Done(store.Action{ID: "a0031", CaseID: "auto-albums", Status: "done", Kind: store.KindAutoAlbums, Steps: []store.Step{
-		{Op: "remove_from_album", PhotoID: "1", Done: true, Before: []byte(`{"album_id":"A","title":"Auto caricamento"}`)},
-		{Op: "remove_from_album", PhotoID: "2", Done: true, Before: []byte(`{"album_id":"A","title":"Auto caricamento"}`)}}}, c)
-	got := read(t, filepath.Join(dir, "2026_10_28.md"))
-	want := agent + "\t\t- flickr-sync: tolte 2 foto dall'album automatico 'Auto caricamento': [1](https://www.flickr.com/photos/lorello/1), [2](https://www.flickr.com/photos/lorello/2) (azione #a0031, undo: `flickr-sync undo a0031`)\n"
-	if got != want {
+	st := func(id string) store.Step {
+		return store.Step{Op: "remove_from_album", PhotoID: id, Done: true, Before: []byte(`{"album_id":"A","title":"Auto caricamento"}`)}
+	}
+	r.Done(store.Action{ID: "a0031", CaseID: "auto-albums", Status: "done", Kind: store.KindAutoAlbums, Steps: []store.Step{st("1"), st("2")}}, c)
+	p := filepath.Join(dir, "2026_10_28.md")
+	want := agent + "\t\t- flickr-sync: album automatici: oggi tolte 2 foto in 1 giro (azione #a0031, undo di un giro: `flickr-sync undo <azione>`)\n"
+	if got := read(t, p); got != want {
+		t.Fatalf("got\n%q\nwant\n%q", got, want)
+	}
+	// un'altra riga in mezzo: il riepilogo si aggiorna sul posto
+	r.Done(store.Action{ID: "a0032", CaseID: "x", Status: "done", Kind: store.KindAutoAlbums}, c) // 0 foto: niente
+	r.Done(store.Action{ID: "a0033", CaseID: "auto-albums", Status: "partial", Kind: store.KindAutoAlbums, Steps: []store.Step{st("3"), {Op: "remove_from_album", PhotoID: "4"}}}, c)
+	r.Done(store.Action{ID: "a0034", CaseID: "auto-albums", Status: "done", Kind: store.KindAutoAlbums, Steps: []store.Step{st("5"), st("6"), st("7")}}, c)
+	want = agent + "\t\t- flickr-sync: album automatici: oggi tolte 6 foto in 3 giri (azioni #a0031–#a0034, undo di un giro: `flickr-sync undo <azione>`)\n"
+	if got := read(t, p); got != want {
 		t.Fatalf("got\n%q\nwant\n%q", got, want)
 	}
 }
 
-func TestJournalAutoAlbumsPartialAndUndone(t *testing.T) {
+func TestJournalAutoAlbumsUndone(t *testing.T) {
 	r, _, dir := setup(t)
 	c := store.CaseRec{ID: "auto-albums", Base: "auto-albums"}
 	steps := []store.Step{
-		{Op: "remove_from_album", PhotoID: "1", Done: true, Before: []byte(`{"album_id":"A","title":"Auto caricamento"}`)},
-		{Op: "remove_from_album", PhotoID: "2", Before: []byte(`{"album_id":"B","title":"Auto Upload"}`)}}
-	r.Done(store.Action{ID: "a0032", CaseID: "auto-albums", Status: "partial", Kind: store.KindAutoAlbums, Steps: steps}, c)
-	undone := []store.Step{steps[0], steps[1]}
-	undone[0].Done = false
-	r.Done(store.Action{ID: "a0032", CaseID: "auto-albums", Status: "undone", Kind: store.KindAutoAlbums, Steps: undone}, c)
+		{Op: "remove_from_album", PhotoID: "1", Before: []byte(`{"album_id":"A","title":"Auto caricamento"}`)},
+		{Op: "remove_from_album", PhotoID: "2", Done: true, Before: []byte(`{"album_id":"B","title":"Auto Upload"}`)}}
+	r.Done(store.Action{ID: "a0032", CaseID: "auto-albums", Status: "undone", Kind: store.KindAutoAlbums, Steps: []store.Step{steps[0], steps[0]}}, c)
+	r.Done(store.Action{ID: "a0033", CaseID: "auto-albums", Status: "undo_partial", Kind: store.KindAutoAlbums, Steps: steps}, c)
 	got := read(t, filepath.Join(dir, "2026_10_28.md"))
 	want := agent +
-		"\t\t- flickr-sync: svuotamento album automatici interrotto a metà, tolta 1 foto dall'album automatico 'Auto caricamento': [1](https://www.flickr.com/photos/lorello/1) — il resto al prossimo giro (azione #a0032, undo: `flickr-sync undo a0032`)\n" +
-		"\t\t- flickr-sync: rimesse negli album automatici le foto [1](https://www.flickr.com/photos/lorello/1), [2](https://www.flickr.com/photos/lorello/2) (azione #a0032)\n"
+		"\t\t- flickr-sync: album automatici: rimesse 2 foto (annullata azione #a0032)\n" +
+		"\t\t- flickr-sync: album automatici: annullamento interrotto a metà, 1 foto ancora da rimettere (azione #a0033, `flickr-sync undo a0033`)\n"
 	if got != want {
 		t.Fatalf("got\n%q\nwant\n%q", got, want)
 	}

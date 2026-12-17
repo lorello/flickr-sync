@@ -36,7 +36,7 @@ func TestAutoAlbumsYesThenUndo(t *testing.T) {
 	if !strings.Contains(out, "a0001") || !strings.Contains(out, "1 rimaste al prossimo giro") {
 		t.Fatalf("out %s", out)
 	}
-	if !strings.Contains(h.journalToday(), "tolta 1 foto dall'album automatico 'Auto caricamento'") {
+	if !strings.Contains(h.journalToday(), "album automatici: oggi tolte 1 foto in 1 giro (azione #a0001") {
 		t.Fatalf("journal %s", h.journalToday())
 	}
 	h.mustRun("undo", "a0001")
